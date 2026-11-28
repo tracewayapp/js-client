@@ -1,0 +1,5 @@
+app/node_modules/
+app/dist-*/
+# Results: the CI runs write fieldtest/out/, a workstation writes into the sdk-field-test checkout.
+out/
+results/

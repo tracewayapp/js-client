@@ -1,0 +1,169 @@
+name: Field test (Fieldmart in Chromium)
+
+# Started by hand only. Builds the Fieldmart web app in fieldtest/app twice, without the SDK (off) and with the SDK
+# packages of this ref, or of `sdk_ref`, and runs it in headless Chromium at the phone class with the same harness as
+# on a workstation (fieldtest/harness/run.mjs), one job per scenario. The field-test gateway (fieldtest/shared) runs
+# in capture mode on each runner and answers the SDK itself; what the SDK sent leaves the runner only as the workflow
+# artifact, to be forwarded into a Traceway instance afterwards. Uses no secrets.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'smoke: one S1 block of off, off2 and stream-img, and one S6 stream-img evidence run; plan: blocks of the scenarios below'
+        type: choice
+        options: [smoke, plan]
+        default: smoke
+      scenarios:
+        description: 'plan mode: scenarios, comma-separated (S0..S6), one job each'
+        type: string
+        default: 'S1'
+      variants:
+        description: 'plan mode: variants, comma-separated'
+        type: string
+        default: 'off,off2,core,buffer,stream-img'
+      repetitions:
+        description: 'plan mode: blocks per scenario (after one warm-up block)'
+        type: string
+        default: '1'
+      evidence:
+        description: 'plan mode: record the screen and take checkpoint screenshots in every run'
+        type: boolean
+        default: false
+      campaign:
+        description: 'Campaign id, used for the results folder name'
+        type: string
+        default: 'FT-manual'
+      seed:
+        description: 'Seed for the order of variants inside a block'
+        type: string
+        default: '1'
+      sdk_ref:
+        description: 'Branch, tag or commit whose packages/ the SDK build uses; empty: this ref'
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  scenarios:
+    runs-on: ubuntu-latest
+    outputs:
+      list: ${{ steps.list.outputs.list }}
+    steps:
+      - id: list
+        env:
+          FM_MODE: ${{ inputs.mode }}
+          FM_SCENARIOS: ${{ inputs.scenarios }}
+        run: |
+          if [ "$FM_MODE" = smoke ]; then
+            list='["S1","S6"]'
+          else
+            list=$(node -e 'const s = process.env.FM_SCENARIOS.split(",").map((x) => x.trim()).filter(Boolean);
+              const bad = s.filter((x) => !/^S[0-6]$/.test(x));
+              if (bad.length || !s.length) { console.error("scenarios must be S0..S6: " + bad.join(",")); process.exit(1); }
+              console.log(JSON.stringify(s));')
+          fi
+          echo "list=$list" >> "$GITHUB_OUTPUT"
+
+  run:
+    needs: scenarios
+    name: ${{ matrix.scenario }}
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: ${{ fromJSON(needs.scenarios.outputs.list) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    env:
+      OUT: ${{ github.workspace }}/fieldtest/out
+      SDK_DIR: ${{ inputs.sdk_ref != '' && 'sdk' || '.' }}
+      FM_MODE: ${{ inputs.mode }}
+      FM_SCENARIO: ${{ matrix.scenario }}
+      FM_VARIANTS: ${{ inputs.variants }}
+      FM_REPETITIONS: ${{ inputs.repetitions }}
+      FM_EVIDENCE: ${{ inputs.evidence }}
+      FM_CAMPAIGN: ${{ inputs.campaign }}
+      FM_SEED: ${{ inputs.seed }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/checkout@v7.0.1
+        if: inputs.sdk_ref != ''
+        with:
+          ref: ${{ inputs.sdk_ref }}
+          path: sdk
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: '24'
+
+      - name: ffmpeg (the evidence runs' screen video)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: The SDK packages, built and packed
+        run: |
+          npm ci
+          if [ "$SDK_DIR" != . ]; then (cd "$SDK_DIR" && npm ci); fi
+          cd "$SDK_DIR"
+          for p in core opamp frontend react; do npm run build --workspace "@tracewayapp/$p"; done
+          mkdir -p "$RUNNER_TEMP/sdk"
+          npm pack --pack-destination "$RUNNER_TEMP/sdk" \
+            --workspace @tracewayapp/core --workspace @tracewayapp/opamp \
+            --workspace @tracewayapp/frontend --workspace @tracewayapp/react
+          echo "FM_SDK_COMMIT=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+
+      # The app's lock installs the vendored 2.1.0 packages; the packed ones of the ref replace their files, so the
+      # SDK build is the ref's. A ref that adds a dependency to these packages needs it in the app's lock too.
+      - name: The app, without and with the SDK
+        working-directory: fieldtest/app
+        run: |
+          npm ci
+          for t in "$RUNNER_TEMP"/sdk/tracewayapp-*.tgz; do
+            name=$(basename "$t" | sed -E 's/^tracewayapp-([a-z-]+)-[0-9].*\.tgz$/\1/')
+            dest="node_modules/@tracewayapp/$name"
+            test -d "$dest"
+            find "$dest" -mindepth 1 -maxdepth 1 ! -name node_modules -exec rm -r {} +
+            tar -xzf "$t" -C "$dest" --strip-components=1
+          done
+          npm run build
+          mkdir -p "$OUT"
+          node ../harness/check-off.mjs --out "$OUT/off-proof.json"
+          grep -q "sdk-$FM_SDK_COMMIT" dist-sdk/assets/app-*.js
+          ls -l dist-off/assets dist-sdk/assets | tee "$OUT/app-sizes.txt"
+
+      - name: Chromium
+        run: npx --no-install playwright install --with-deps chromium
+
+      - name: Fixtures, and the gateway in capture mode
+        run: |
+          FIXTURES="$RUNNER_TEMP/fixtures"
+          node fieldtest/shared/fixtures/gen.mjs --out "$FIXTURES" --seed 20261128
+          node fieldtest/shared/fixtures/gen.mjs --check "$FIXTURES" --lock fieldtest/shared/fixtures.lock.json
+          mkdir -p "$OUT/ledger"
+          nohup node fieldtest/shared/gateway/gateway.mjs --mode capture --port 18190 \
+            --fixtures "$FIXTURES" --ledger "$OUT/ledger" > "$OUT/gateway.log" 2>&1 &
+          for i in $(seq 30); do curl -sf http://127.0.0.1:18190/ctl/health && break; sleep 1; done
+
+      - name: Runs
+        run: |
+          echo "runner: $(nproc) cores, $(free -m | awk '/Mem:/ {print $2}') MB, node $(node --version), SDK $FM_SDK_COMMIT"
+          node fieldtest/harness/ci.mjs --mode "$FM_MODE" --scenario "$FM_SCENARIO" --variants "$FM_VARIANTS" \
+            --repetitions "$FM_REPETITIONS" --evidence "$FM_EVIDENCE" --seed "$FM_SEED" \
+            --campaign "$FM_CAMPAIGN" --results "$OUT" --ledger "$OUT/ledger"
+
+      - uses: actions/upload-artifact@v7.0.2
+        if: always()
+        with:
+          name: fieldtest-web-${{ matrix.scenario }}-${{ github.run_id }}
+          path: |
+            fieldtest/out/
+            fieldtest/app/dist-off/
+            fieldtest/app/dist-sdk/
+          retention-days: 14
+          if-no-files-found: warn
