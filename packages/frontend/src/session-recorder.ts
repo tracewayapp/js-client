@@ -257,8 +257,10 @@ export class SessionRecorder {
     };
   }
 
+  /** A segment that leaves `current` takes no more pictures: what it holds may already be uploaded. */
   private replaceCurrent(): Segment {
     const old = this.current;
+    old.images.close();
     this.current = this.newSegment();
     return old;
   }

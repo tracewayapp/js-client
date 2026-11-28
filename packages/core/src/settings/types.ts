@@ -45,9 +45,11 @@ export interface SignalSettings {
 
 /**
  * Pictures in the replay. Browser: `off` records every image as an empty box of its size, `wifi` (the default)
- * records image URLs, which the replay loads, and `always` also puts small copies of the page's own images into the
- * recording. Mobile: `wifi` uploads pictures on an unmetered network only. The `replayImages` option caps the
- * setting: the lower of the two applies (`off` < `wifi` < `always`).
+ * records image URLs, which the replay loads, and `always` also puts small copies of the `<img>` pictures the SDK may
+ * read into the recording: those of the page's own origin, and those of another origin whose server allows CORS
+ * (`Access-Control-Allow-Origin`), which the SDK loads once more for it; the others stay URLs. Mobile: `wifi` uploads
+ * pictures on an unmetered network only. The `replayImages` option caps the setting: the lower of the two applies
+ * (`off` < `wifi` < `always`).
  */
 export type TracewayImagePolicy = "off" | "wifi" | "always";
 

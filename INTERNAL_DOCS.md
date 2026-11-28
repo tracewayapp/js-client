@@ -352,7 +352,12 @@ text node, so both `maskEvent` and the image sanitiser tell it by its parent. `r
 adds, which sets rrweb's `rr_dataURL` on serialized `<img>` nodes from an offscreen canvas (displayed size; alpha
 scanned at every size, PNG ≤ 192 px with alpha, never JPEG, else JPEG 0.45 ≤ 384 px; ≤ 48 KiB after one half-size
 retry, LRU of 128, 4 MiB per session kept in
-sessionStorage across pages, 16 ms per event) and never touches the page's elements. `ReplaySegmentImages` holds a
+sessionStorage across pages, 16 ms per event) and never touches the page's elements. A picture that taints the
+canvas (another origin, loaded without `crossorigin`) is loaded again by `loadWithCors`: an `Image` of the SDK's own
+with `crossOrigin = "anonymous"`, the page image's `referrerPolicy` and `fetchpriority=low`, at most 16 at a time.
+Its copy goes into the nodes that wait for it while their `ReplaySegmentImages` is not `closed` (the recorder closes
+a segment when it leaves `current`) and into the LRU for the next snapshots; a refused load marks the origin, which
+is not asked again on that page. `ReplaySegmentImages` holds a
 segment's allowance of 131,072 characters of copies; the copy that would go over it removes every `rr_dataURL` the
 segment has and stops the encoder until the next segment, and nothing else changes, so the segment is what `wifi`
 records. Under every policy `ImageInliner.sanitize` removes page-supplied `data:image/` values from attributes,

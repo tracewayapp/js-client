@@ -57,9 +57,11 @@ All ten workspace packages move to 2.1.0 together, as the repo releases them: th
   SDKs' `error`, the value thrown or passed to `captureException` (undefined for a message), and `isMessage`, so
   `beforeCapture: (e) => !(e.error instanceof PaymentDeclined)` works.
 - The replay honours `replay.images` (default `"wifi"`): `"off"` records pictures as empty boxes of their size,
-  `"wifi"` keeps URL references, `"always"` also adds small copies of the pictures the page may read (displayed size,
-  at most 384 px, JPEG 0.45, at most 48 KiB each, 128 kept, 4 MiB per session) without touching the page's own
-  `<img>` elements. A picture with transparency is never JPEG, which would replay it as a black box: it is PNG at
+  `"wifi"` keeps URL references, `"always"` also adds small copies of the `<img>` pictures the SDK may read (displayed
+  size, at most 384 px, JPEG 0.45, at most 48 KiB each, 128 kept, 4 MiB per session) without touching the page's own
+  `<img>` elements. That is a picture of the page's origin, and one of another origin (a CDN) whose server allows
+  CORS: the SDK loads it once more, in CORS mode, into an image of its own, and uses that copy. A server without CORS
+  headers keeps its pictures as URLs; the browser logs one CORS error for its origin, which the SDK asks no more. A picture with transparency is never JPEG, which would replay it as a black box: it is PNG at
   most 192 px. A replay segment holds at most 128 KiB (131,072 characters) of copies: a segment that would go over
   it loses its copies and keeps the URL references (`src`, `srcset`, `poster`, SVG `href`), so it replays exactly as
   under `"wifi"`, and the next segment starts with its own allowance. `"always"` never shows fewer pictures than

@@ -74,11 +74,42 @@ function picture(
   return { img, node };
 }
 
-/** A generous time budget by default, so a slow test machine encodes everything. */
-function setup(pictures: Array<ReturnType<typeof picture>>, budgetMs = 10_000) {
+/** A generous time budget by default, so a slow test machine encodes everything. No server allows CORS. */
+function setup(
+  pictures: Array<ReturnType<typeof picture>>,
+  budgetMs = 10_000,
+  loadCors: (url: string, referrerPolicy: string) => Promise<HTMLImageElement | null> = async () => null,
+) {
   const byId = new Map<number, Node>(pictures.map((p) => [p.node.id, p.img]));
-  return new ImageInliner((id) => byId.get(id) ?? null, budgetMs);
+  return new ImageInliner((id) => byId.get(id) ?? null, budgetMs, loadCors);
 }
+
+/** An image the SDK loaded itself, as the browser has it once loaded. */
+function loadedCopy(width: number, height: number): HTMLImageElement {
+  const img = document.createElement("img");
+  for (const [key, value] of Object.entries({ complete: true, naturalWidth: width, naturalHeight: height }))
+    Object.defineProperty(img, key, { configurable: true, value });
+  return img;
+}
+
+/** As in a browser: drawing the page's own picture of another origin taints the canvas, which then may not be read. */
+function tainting(...foreign: HTMLImageElement[]) {
+  let last: unknown;
+  vi.mocked(HTMLCanvasElement.prototype.getContext).mockImplementation(function (this: HTMLCanvasElement) {
+    const canvas = this;
+    return {
+      drawImage: (image: unknown) => {
+        last = image;
+      },
+      getImageData: () => {
+        if (foreign.includes(last as HTMLImageElement)) throw new DOMException("tainted", "SecurityError");
+        return { data: new Uint8ClampedArray(canvas.width * canvas.height * 4).fill(255) };
+      },
+    } as any;
+  });
+}
+
+const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 function snapshot(pictures: Array<ReturnType<typeof picture>>): eventWithTime {
   return {
@@ -160,19 +191,89 @@ describe("ImageInliner", () => {
     expect(tooLarge.node.attributes.rr_dataURL).toBeUndefined();
   });
 
-  it("leaves the page's own image alone and keeps the URL of a picture it may not read", () => {
+  it("leaves the page's own image alone and keeps the URL of a picture it may not read", async () => {
     toDataURL.mockImplementation(() => {
       throw new DOMException("tainted", "SecurityError");
     });
     const foreign = picture([300, 200], [300, 200], "https://cdn.other.test/a.jpg");
-    const inliner = setup([foreign]);
+    const loadCors = vi.fn(async () => null);
+    const inliner = setup([foreign], 10_000, loadCors);
     inliner.inline(snapshot([foreign]));
+    await tick();
     inliner.inline(snapshot([foreign]));
     expect(toDataURL).toHaveBeenCalledTimes(1);
+    expect(loadCors).toHaveBeenCalledTimes(1);
     expect(foreign.node.attributes.rr_dataURL).toBeUndefined();
     expect(foreign.img.hasAttribute("crossorigin")).toBe(false);
     expect(foreign.img.crossOrigin).toBeNull();
     expect(foreign.img.getAttribute("src")).toBe("https://cdn.other.test/a.jpg");
+  });
+
+  it("reads a picture of another origin again with CORS, on an image of its own, into the segment still recorded (web-002)", async () => {
+    const foreign = picture([600, 400], [150, 100], "https://cdn.other.test/photo.jpg");
+    foreign.img.referrerPolicy = "no-referrer";
+    tainting(foreign.img);
+    const loadCors = vi.fn(async () => loadedCopy(600, 400));
+    const segment = new ReplaySegmentImages();
+    const inliner = setup([foreign], 10_000, loadCors);
+    inliner.inline(snapshot([foreign]), true, segment);
+    expect(loadCors).toHaveBeenCalledWith("https://cdn.other.test/photo.jpg", "no-referrer");
+    await vi.waitFor(() => expect(foreign.node.attributes.rr_dataURL).toMatch(/^data:image\/jpeg;base64,/));
+    expect(drawn).toEqual([{ width: 150, height: 100, type: "image/jpeg", quality: 0.45 }]);
+    expect(inliner.bytes).toBe(String(foreign.node.attributes.rr_dataURL).length);
+    expect(foreign.node.attributes.src).toBe("https://cdn.other.test/photo.jpg");
+    // The page's own image is not touched: no crossOrigin, which would load it again and break it without CORS.
+    expect(foreign.img.hasAttribute("crossorigin")).toBe(false);
+    expect(foreign.img.crossOrigin).toBeNull();
+    expect(foreign.img.getAttribute("src")).toBe("https://cdn.other.test/photo.jpg");
+    // The next snapshot takes the copy it has.
+    const next = new ReplaySegmentImages();
+    inliner.inline(snapshot([foreign]), true, next);
+    expect(foreign.node.attributes.rr_dataURL).toMatch(/^data:image\/jpeg;base64,/);
+    expect(loadCors).toHaveBeenCalledTimes(1);
+    expect(drawn).toHaveLength(1);
+  });
+
+  it("keeps the URL of a picture whose server does not allow CORS, and asks each origin once (web-002)", async () => {
+    const a = picture([100, 100], [100, 100], "https://cdn.other.test/a.jpg");
+    const b = picture([100, 100], [100, 100], "https://cdn.other.test/b.jpg");
+    const c = picture([100, 100], [100, 100], "https://img.third.test/c.jpg");
+    tainting(a.img, b.img, c.img);
+    const loadCors = vi.fn(async () => null);
+    const inliner = setup([a, b, c], 10_000, loadCors);
+    inliner.inline(snapshot([a]), true, new ReplaySegmentImages());
+    await tick();
+    // The browser reports a refused request on the console: the origin that refused is not asked again.
+    inliner.inline(snapshot([a, b, c]), true, new ReplaySegmentImages());
+    await tick();
+    expect(loadCors.mock.calls.map(([url]) => url)).toEqual(["https://cdn.other.test/a.jpg", "https://img.third.test/c.jpg"]);
+    for (const p of [a, b, c]) {
+      expect(p.node.attributes.rr_dataURL).toBeUndefined();
+      expect(p.node.attributes.src).toBe(p.img.getAttribute("src"));
+    }
+    expect(drawn).toEqual([]);
+    expect(inliner.bytes).toBe(0);
+  });
+
+  it("puts a copy that arrives after its segment ended only into the next snapshot (web-002)", async () => {
+    const foreign = picture([200, 200], [100, 100], "https://cdn.other.test/late.jpg");
+    tainting(foreign.img);
+    let arrive!: (copy: HTMLImageElement | null) => void;
+    const loadCors = vi.fn(() => new Promise<HTMLImageElement | null>((resolve) => (arrive = resolve)));
+    const inliner = setup([foreign], 10_000, loadCors);
+    const first = new ReplaySegmentImages();
+    inliner.inline(snapshot([foreign]), true, first);
+    // Asked again while it is read: no second request.
+    inliner.inline(snapshot([foreign]), true, first);
+    expect(loadCors).toHaveBeenCalledTimes(1);
+    first.close();
+    arrive(loadedCopy(200, 200));
+    await tick();
+    expect(foreign.node.attributes.rr_dataURL).toBeUndefined();
+    expect(inliner.bytes).toBe(0);
+    inliner.inline(snapshot([foreign]), true, new ReplaySegmentImages());
+    expect(foreign.node.attributes.rr_dataURL).toMatch(/^data:image\/jpeg;base64,/);
+    expect(loadCors).toHaveBeenCalledTimes(1);
   });
 
   it("skips images rrweb blanked or masked (no src), not loaded yet, or that are not images", () => {

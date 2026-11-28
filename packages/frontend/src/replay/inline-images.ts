@@ -1,4 +1,5 @@
 import type { eventWithTime } from "@rrweb/types";
+import { guarded } from "../guarded.js";
 
 /** The longest side of an inlined picture, in pixels: it is drawn at its displayed size, never larger. */
 const MAX_SIDE = 384;
@@ -7,6 +8,8 @@ const MAX_PNG_SIDE = 192;
 const MAX_IMAGE_BYTES = 48 * 1024;
 /** Encoded pictures kept for the next snapshots; the one used longest ago makes room for a new one. */
 const MAX_IMAGES = 128;
+/** Pictures of other origins read again at the same time; one more waits for the next snapshot. */
+const MAX_CORS_READS = 16;
 export const MAX_SESSION_IMAGE_BYTES = 4 * 1024 * 1024;
 
 interface SerializedNode {
@@ -43,6 +46,8 @@ function imageBox(node: Node | null): BoxedImage["box"] {
 export class ReplaySegmentImages {
   /** Past the allowance the segment carries no copies: its pictures are URL references, as under `"wifi"`. */
   overflowed = false;
+  /** The segment is no longer recorded (completed, uploaded or dropped): a copy that arrives later is not added. */
+  closed = false;
   private bytes = 0;
   private exposedBytes = 0;
   private copies: Record<string, unknown>[] = [];
@@ -60,6 +65,10 @@ export class ReplaySegmentImages {
   // A partial segment may already have been uploaded by an earlier error.
   expose(): void {
     this.exposedBytes = this.bytes;
+  }
+
+  close(): void {
+    this.closed = true;
   }
 
   /** Returns the adjustment to the session budget. Refund images removed before any partial export. */
@@ -141,12 +150,40 @@ function stripStyleAttribute(value: unknown): void {
 const isStyle = (node: Node | null | undefined): boolean => /^style$/i.test(node?.nodeName ?? "");
 
 /**
+ * Loads a picture again in CORS mode, into an image of the SDK's own that never joins the page. It resolves with that
+ * image once loaded, which may be drawn and read only because its server allowed it (`Access-Control-Allow-Origin`),
+ * or with null when the server did not allow it or the load failed.
+ */
+export type CorsImageLoader = (url: string, referrerPolicy: string) => Promise<HTMLImageElement | null>;
+
+export const loadWithCors: CorsImageLoader = (url, referrerPolicy) =>
+  new Promise((resolve) => {
+    const image = new Image();
+    image.crossOrigin = "anonymous";
+    image.referrerPolicy = referrerPolicy;
+    image.decoding = "async";
+    // After the page's own requests.
+    image.setAttribute("fetchpriority", "low");
+    image.onload = () => resolve(image);
+    image.onerror = () => resolve(null);
+    image.src = url;
+  });
+
+interface Waiting {
+  key: string;
+  nodes: Array<{ attributes: Record<string, unknown>; segment?: ReplaySegmentImages }>;
+}
+
+/**
  * `replay.images = "always"`: puts a small copy of each `<img>` of the page into the recording, as rrweb's
  * `rr_dataURL`, which the replay shows instead of loading the URL. It runs on the nodes rrweb has just serialized, so
- * the page's own images are never touched: no `crossOrigin` is set on them, as rrweb's `inlineImages` does, and a
- * picture from another origin that the browser does not let a page read stays a URL reference. A masked or blanked
- * image is serialized without its `src` and is skipped. At most `budgetMs` of encoding per recorder event; an image
- * left over is encoded at the next snapshot.
+ * the page's own images are never touched: no `crossOrigin` is set on them, as rrweb's `inlineImages` does, which
+ * would load them again and break those whose server sends no CORS headers. A picture from another origin that the
+ * page may not read is loaded once more, in CORS mode, into an image of the SDK's own (`loadCors`): when its server
+ * allows CORS, the copy goes into the nodes that wait for it while their segment is still recorded, and into the
+ * next snapshots; otherwise it stays a URL reference, and that origin is not asked again. A masked or blanked image
+ * is serialized without its `src` and is skipped. At most `budgetMs` of encoding per recorder event; an image left
+ * over is encoded at the next snapshot.
  */
 export class ImageInliner {
   /** What this session's recording carries of pictures; past 4 MiB, images stay URL references. */
@@ -156,10 +193,15 @@ export class ImageInliner {
   private canvas: HTMLCanvasElement | null = null;
   /** The `<style>` elements of the recording and their text nodes: rrweb does not mark the text as CSS. */
   private readonly styleIds = new Set<number>();
+  /** Pictures of other origins being loaded with CORS, by the identity of the page's image. */
+  private readonly reading = new Map<object, Waiting>();
+  /** Origins whose server did not allow CORS: the browser logs each refused request, so it is asked once. */
+  private readonly refused = new Set<string>();
 
   constructor(
     private readonly element: (id: number) => Node | null,
     private readonly budgetMs = 16,
+    private readonly loadCors: CorsImageLoader = loadWithCors,
   ) {}
 
   // A new resource load invalidates the identity even if the same element still has the same URL.
@@ -304,12 +346,31 @@ export class ImageInliner {
     const cached = this.encoded.get(id);
     let url = cached && cached.key === key ? cached.url : undefined;
     if (url === undefined) {
+      const waiting = this.reading.get(id);
+      if (waiting) {
+        if (waiting.key === key) waiting.nodes.push({ attributes, segment });
+        return;
+      }
       if (performance.now() > until) return;
-      url = this.encode(img, width, height);
+      const encoded = this.encode(img, width, height);
+      if (encoded === null && key !== null && this.readWithCors(source, img.referrerPolicy, width, height, id, key)) {
+        // The node gets the copy when it arrives; with too many loading, the next snapshot tries again.
+        this.reading.get(id)?.nodes.push({ attributes, segment });
+        return;
+      }
+      url = encoded ?? "";
     }
+    this.remember(id, key, url);
+    this.place(attributes, url, segment);
+  }
+
+  private remember(id: object, key: string | null, url: string): void {
     this.encoded.delete(id);
     if (key !== null) this.encoded.set(id, { key, url });
     if (this.encoded.size > MAX_IMAGES) this.encoded.delete(this.encoded.keys().next().value!);
+  }
+
+  private place(attributes: Record<string, unknown>, url: string, segment?: ReplaySegmentImages): void {
     if (url && this.bytes + url.length <= MAX_SESSION_IMAGE_BYTES) {
       if (segment) this.bytes += segment.add(attributes, url);
       else {
@@ -319,8 +380,43 @@ export class ImageInliner {
     }
   }
 
-  /** A data URL of at most 48 KiB, or "" when the picture cannot be read or is still too large at half the size. */
-  private encode(img: HTMLImageElement, width: number, height: number): string {
+  /**
+   * Loads a picture the page may not read once more, with CORS (`loadCors`), and encodes that copy. False when it
+   * cannot be: an address that is not http(s), or an origin that refused before. True when it is loading, or when
+   * too many are, in which case the next snapshot tries it again.
+   */
+  private readWithCors(source: string, referrerPolicy: string, width: number, height: number, id: object, key: string): boolean {
+    let origin: string;
+    try {
+      const url = new URL(source, document.baseURI);
+      if (url.protocol !== "http:" && url.protocol !== "https:") return false;
+      origin = url.origin;
+    } catch {
+      return false;
+    }
+    if (this.refused.has(origin)) return false;
+    if (this.reading.size >= MAX_CORS_READS) return true;
+    const waiting: Waiting = { key, nodes: [] };
+    this.reading.set(id, waiting);
+    const done = (copy: HTMLImageElement | null) =>
+      guarded("images", () => {
+        if (this.reading.get(id) === waiting) this.reading.delete(id);
+        const url = copy ? this.encode(copy, width, height) : null;
+        if (url === null) this.refused.add(origin);
+        this.remember(id, key, url ?? "");
+        if (!url) return;
+        for (const { attributes, segment } of waiting.nodes) if (!segment?.closed) this.place(attributes, url, segment);
+      });
+    const started = guarded("images", () => (void this.loadCors(source, referrerPolicy).then(done, () => done(null)), true), false);
+    if (!started) this.reading.delete(id);
+    return started;
+  }
+
+  /**
+   * A data URL of at most 48 KiB, "" when it cannot be made (no canvas, still too large at half the size), or null
+   * when the picture taints the canvas: one of another origin, which the page may not read.
+   */
+  private encode(img: HTMLImageElement, width: number, height: number): string | null {
     try {
       const canvas = (this.canvas ??= document.createElement("canvas"));
       let alpha: boolean | undefined;
@@ -348,8 +444,9 @@ export class ImageInliner {
         height = Math.ceil(height / 2);
         attempt++;
       }
-    } catch {
-      // A picture from another origin taints the canvas; no canvas at all (a test DOM) is the same.
+    } catch (error) {
+      // A picture from another origin taints the canvas. No canvas at all (a test DOM) is another failure.
+      if (error instanceof DOMException && error.name === "SecurityError") return null;
     }
     return "";
   }
