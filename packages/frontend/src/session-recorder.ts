@@ -35,6 +35,10 @@ export const MASKED_INPUTS: Record<string, true> = Object.fromEntries(
     .map((type) => [type, true]),
 );
 
+/** rrweb's event types that make up a full snapshot (`EventType` of `@rrweb/types`, kept out of the bundle). */
+const FULL_SNAPSHOT = 2;
+const META = 4;
+
 /** With `replay.images = "off"`: every picture is recorded as an empty box of its size. */
 export const IMAGE_SELECTOR = "img, picture, image, input[type=image]";
 
@@ -112,7 +116,7 @@ export class SessionRecorder {
       .then(({ record }) => {
         this.recordFn = record;
         if (!this.wanted || this.stopFn) return;
-        this.current = this.newSegment();
+        this.replaceCurrent();
         this.previous = null;
         this.stopFn =
           record({
@@ -138,7 +142,7 @@ export class SessionRecorder {
   stop(): void {
     this.images.clearCache();
     this.wanted = false;
-    this.current = this.newSegment();
+    this.replaceCurrent();
     this.previous = null;
     if (this.stopFn) {
       this.stopFn();
@@ -178,32 +182,43 @@ export class SessionRecorder {
   private onEvent(event: eventWithTime): void {
     // Subscriber errors must not break recording.
     if (this.onActivity) guarded("replay", this.onActivity);
-    if (
+    // The event that fills the segment ends it. It happened before the snapshot that starts the next segment, which
+    // rrweb stamps once it has serialized the page and which already shows the event: stored after that snapshot,
+    // its timestamp would go back. A snapshot's own Meta and FullSnapshot never rotate, so a snapshot slower than
+    // the segment does not start another one.
+    const full =
       this.current.events.length > 0 &&
-      event.timestamp - this.current.startedAtMs >= this.segmentDuration
-    ) {
-      const completed = this.current;
-      completed.images.completeLayout();
-      const tooStale =
-        event.timestamp - this.current.startedAtMs >= 2 * this.segmentDuration;
-      this.previous = tooStale ? null : this.current;
-      this.current = this.newSegment();
-      this.recordFn?.takeFullSnapshot();
-      // Notify subscribers about the completed segment after we've rotated so
-      // they observe a stable recorder state. `endedAt` is the timestamp of
-      // the last event included in the segment.
-      if (this.onSegmentReady && completed.events.length > 0) {
-        const lastTs = completed.events[completed.events.length - 1]!.timestamp;
-        // Subscriber errors must not break recording — rrweb keeps emitting.
-        guarded("replay", () =>
-          this.onSegmentReady!({
-            events: completed.events,
-            startedAt: completed.startedAt,
-            endedAt: new Date(lastTs).toISOString(),
-          }),
-        );
-      }
+      event.type !== META &&
+      event.type !== FULL_SNAPSHOT &&
+      event.timestamp - this.current.startedAtMs >= this.segmentDuration;
+    this.store(event);
+    if (full) this.rotate(event.timestamp);
+  }
+
+  private rotate(now: number): void {
+    const completed = this.current;
+    completed.images.completeLayout();
+    const tooStale = now - completed.startedAtMs >= 2 * this.segmentDuration;
+    this.previous = tooStale ? null : completed;
+    this.replaceCurrent();
+    this.recordFn?.takeFullSnapshot();
+    // Notify subscribers about the completed segment after we've rotated so
+    // they observe a stable recorder state. `endedAt` is the timestamp of
+    // the last event included in the segment.
+    if (this.onSegmentReady && completed.events.length > 0) {
+      const lastTs = completed.events[completed.events.length - 1]!.timestamp;
+      // Subscriber errors must not break recording — rrweb keeps emitting.
+      guarded("replay", () =>
+        this.onSegmentReady!({
+          events: completed.events,
+          startedAt: completed.startedAt,
+          endedAt: new Date(lastTs).toISOString(),
+        }),
+      );
     }
+  }
+
+  private store(event: eventWithTime): void {
     // An event that could not be masked is not kept: losing it costs part of the replay, keeping it could show
     // what the page masks.
     if (!guarded("mask", () => (maskEvent(event, this.node), true), false))
@@ -232,15 +247,20 @@ export class SessionRecorder {
     endedAt: string;
   } | null {
     if (this.current.events.length === 0) return null;
-    const completed = this.current;
-    completed.images.completeLayout();
-    this.current = this.newSegment();
+    this.current.images.completeLayout();
+    const completed = this.replaceCurrent();
     const lastTs = completed.events[completed.events.length - 1]!.timestamp;
     return {
       events: completed.events,
       startedAt: completed.startedAt,
       endedAt: new Date(lastTs).toISOString(),
     };
+  }
+
+  private replaceCurrent(): Segment {
+    const old = this.current;
+    this.current = this.newSegment();
+    return old;
   }
 
   private newSegment(): Segment {
@@ -303,7 +323,7 @@ export class SessionRecorder {
    */
   startFresh(): void {
     this.previous = null;
-    this.current = this.newSegment();
+    this.replaceCurrent();
     if (this.stopFn) {
       this.recordFn?.takeFullSnapshot();
     }
@@ -311,7 +331,7 @@ export class SessionRecorder {
 
   flush(): void {
     this.previous = null;
-    this.current = this.newSegment();
+    this.replaceCurrent();
     if (this.stopFn) {
       this.recordFn?.takeFullSnapshot();
     }

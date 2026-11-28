@@ -168,6 +168,33 @@ describe("SessionRecorder with the real recorder", () => {
     expect(recorder.drainCurrent()).toBeNull();
     expect(recorder.hasSegments()).toBe(false);
   });
+
+  it("ends a segment with the change that fills it, so timestamps never go back at the next one (web-001)", async () => {
+    // rrweb stamps an event when it emits it, and the snapshot that starts the next segment once it has serialized
+    // the page: after the change that filled the segment. A large page makes that take a few milliseconds.
+    document.body.innerHTML = `<p id="status">first</p>` + "<div><span>row</span></div>".repeat(1_000);
+    const completed: eventWithTime[][] = [];
+    recorder = new SessionRecorder({
+      segmentDuration: 300,
+      onSegmentReady: (segment) => completed.push(segment.events),
+    });
+    await recorder.start({ maskAllInputs: false });
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    document.querySelector("#status")!.textContent = "segment filled";
+    await vi.waitFor(() => expect(completed).toHaveLength(1));
+
+    const next = recorder.getClipEvents();
+    const all = [...completed[0]!, ...next];
+    const backwards = all
+      .map((event, i) => ({ i, type: event.type, by: i > 0 ? all[i - 1]!.timestamp - event.timestamp : 0 }))
+      .filter((step) => step.by > 0);
+    expect(backwards).toEqual([]);
+    const types = (events: eventWithTime[]) => events.slice(0, 2).map((event) => event.type);
+    expect(types(completed[0]!)).toEqual([EventType.Meta, EventType.FullSnapshot]);
+    expect(types(next)).toEqual([EventType.Meta, EventType.FullSnapshot]);
+    // The change happened before the next segment's snapshot, which already shows it.
+    expect(JSON.stringify(completed[0]!.at(-1))).toContain("segment filled");
+  });
 });
 
 describe("maskAllInputs with the real recorder", () => {

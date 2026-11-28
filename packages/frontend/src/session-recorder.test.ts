@@ -141,6 +141,21 @@ describe("SessionRecorder full-session path is unchanged", () => {
     // The in-memory window still holds previous + current for the always-on path.
     expect(rec.getSegments().length).toBe(2);
   });
+
+  it("never rotates on a snapshot's own events, even one slower than the segment", async () => {
+    const ready = vi.fn();
+    const rec = new SessionRecorder({ segmentDuration: SEGMENT_MS, onSegmentReady: ready });
+    await rec.start();
+    // Rotating on its FullSnapshot would take another snapshot, as slow, which would rotate again.
+    emitFn?.({ type: 4, data: { href: "http://localhost/", width: 800, height: 600 }, timestamp: T0 });
+    emitFn?.({ type: 2, data: { node: {}, initialOffset: { top: 0, left: 0 } }, timestamp: T0 + SEGMENT_MS + 5 });
+    expect(record.takeFullSnapshot).not.toHaveBeenCalled();
+    expect(ready).not.toHaveBeenCalled();
+    expect(rec.getClipEvents().map((e) => e.type)).toEqual([4, 2]);
+    emitIncremental(T0 + SEGMENT_MS + 6);
+    expect(ready).toHaveBeenCalledOnce();
+    expect(ready.mock.calls[0]![0].events.map((e: { type: number }) => e.type)).toEqual([4, 2, 3]);
+  });
 });
 
 describe("SessionRecorder privacy options", () => {

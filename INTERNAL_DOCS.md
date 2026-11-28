@@ -324,7 +324,10 @@ its timers and clears stored telemetry; the remote-config cache is separate.
 rrweb (2.2) is imported lazily, so it loads only when replay is not off. `ReplayController` streams completed
 segments, or keeps them in a byte- and age-bounded buffer; a flush uploads the buffered segments in the lookback window
 plus the in-progress segment as the clip of the triggering exception (it keeps its segment index, so the full segment
-later overwrites it on the server).
+later overwrites it on the server). A segment rotates on the first event at least
+`segmentDuration` after its start, which is its last event; then `takeFullSnapshot()` starts the next one. rrweb
+stamps that snapshot after serializing the page, so the event that filled the segment is older than it. A Meta or
+FullSnapshot never rotates.
 
 `SessionRecorder` turns the `maskAllInputs` setting into rrweb's `maskInputOptions` (`MASKED_INPUTS`: the types
 rrweb's own `maskAllInputs: true` covers plus `hidden` and `file`, which that switch leaves out; unset when the

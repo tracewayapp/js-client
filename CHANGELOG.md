@@ -124,6 +124,9 @@ All ten workspace packages move to 2.1.0 together, as the repo releases them: th
 - `useTraceway()` and `getTraceway()` no longer throw outside the provider or plugin.
 - jQuery no longer reports requests the app aborted (`jqXHR.abort()`).
 - A click on an SVG is reported on the nearest HTML element.
+- The event that fills a replay segment is its last one. It used to be stored after the snapshot that starts the next
+  segment, which rrweb stamps once it has serialized the page, so the timestamps went back by that time (13–55 ms on
+  a slow phone) at every segment start. A snapshot slower than the segment no longer starts another one.
 - The replay upload queue holds at most 20 batches; dropped ones are counted in `traceway.replay.failed_segments`.
   Checkpoints over 512 KiB go to IndexedDB only, not to session storage.
 - `metric()` ignores NaN, negative and non-number values.

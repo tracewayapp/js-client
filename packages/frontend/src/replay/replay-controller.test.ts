@@ -9,7 +9,13 @@ vi.mock("@rrweb/record", () => {
         emit = null;
       };
     }),
-    { takeFullSnapshot: vi.fn() },
+    {
+      // As rrweb does: a Meta and a FullSnapshot, stamped when they are emitted.
+      takeFullSnapshot: vi.fn(() => {
+        emit?.({ type: 4, timestamp: Date.now(), data: {} });
+        emit?.({ type: 2, timestamp: Date.now(), data: {} });
+      }),
+    },
   );
   return { record };
 });
@@ -71,7 +77,8 @@ describe("ReplayController", () => {
       await started(replay, "buffer");
       const now = Date.now();
       emit!({ type: 2, timestamp: now - SEGMENT_MS - 1 });
-      emit!({ type: 2, timestamp: now });
+      // Fills segment 0; the in-progress one starts with the next snapshot.
+      emit!({ type: 3, timestamp: now });
       replay.flush(60_000, "first");
       expect(replay.lastFlushSegments).toBe(1);
       expect(exposed).not.toHaveBeenCalled();
