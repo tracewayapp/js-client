@@ -132,7 +132,10 @@ All ten workspace packages move to 2.1.0 together, as the repo releases them: th
 - Streaming, an exception's replay clip is uploaded on its own, as on the mobile SDKs. It used to go up under the
   index of the segment in progress, which the server stored under the same name when the segment completed: the
   issue then showed the whole segment instead of its clip. The clip still counts against its session's
-  `traceway.collection.*` budget.
+  `traceway.collection.*` budget. Buffering, a clip ends the segment in progress, which goes up as the session's
+  next segment while the next one starts from a new snapshot, and a buffered segment goes up once: a second clip
+  within the lookback used to send the first one's segment again under the same index, so the first exception's
+  clip took the later events.
 - With `replay.images: "always"`, picture copies go into full snapshots only. A copy in the nodes a change adds made
   rrweb's player, when it seeks (the dashboard opens a replay at its end), lose the rest of that change: what the
   page added after a segment started was missing from the replay. A picture added later keeps its URL until the

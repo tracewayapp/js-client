@@ -93,11 +93,15 @@ export class ReplayController {
 
   /**
    * Uploads the buffered segments that ended within the lookback window and
-   * the in-progress segment as it stands, tagged as the clip of `exceptionId`.
-   * The in-progress segment goes up under the index it will complete with, and
-   * the server replaces that upload when it does. Streaming, an exception's
-   * clip is an upload of its own instead, as on the mobile SDKs: the session
-   * gets the segment when it completes, which would otherwise replace the clip.
+   * the in-progress segment, tagged as the clip of `exceptionId`. The server
+   * stores a session's segment under its index, so no index goes up twice with
+   * different events, as on the mobile SDKs: buffering, each buffered segment
+   * goes up once, and the flush ends the in-progress segment, which goes up as
+   * the session's next one while the next starts from a new snapshot.
+   * Streaming, an exception's clip is an upload of its own: the session gets
+   * the segment when it completes. A capture's flush while streaming sends the
+   * in-progress segment under the index it will complete with, and the server
+   * replaces that upload when it does.
    */
   flush(lookbackMs: number, exceptionId?: string, unloading = false): void {
     this.lastFlushSegments = 0;
@@ -109,14 +113,33 @@ export class ReplayController {
     for (const entry of this.buffered) {
       if (entry.endedAtMs >= since) {
         out.push({ ...entry.segment, ...(exceptionId ? { exceptionId } : {}) });
-      }
-      kept.push(entry);
+      } else kept.push(entry);
     }
     this.buffered = kept;
+    this.bufferedBytes = kept.reduce((sum, entry) => sum + entry.bytes, 0);
+
+    const session = this.session.current();
+    if (this.mode === "buffer" && session) {
+      const drained = this.recorder.drainCurrent();
+      this.recorder.startFresh();
+      if (drained) {
+        out.push({
+          sessionId: session.id,
+          segmentIndex: this.currentIndex ?? this.session.nextSegmentIndex(),
+          events: drained.events,
+          startedAt: drained.startedAt,
+          endedAt: drained.endedAt,
+          ...(exceptionId ? { exceptionId } : {}),
+        });
+        this.currentIndex = null;
+        this.persistImageBytes(session.id);
+      }
+      if (out.length > 0) this.lastFlushSegments = this.transport.send(out, { unloading });
+      return;
+    }
 
     const partial = this.recorder.peekCurrent();
     if (partial) {
-      const session = this.session.current();
       const segment: RecordingSegment = {
         events: partial.events,
         startedAt: partial.startedAt,
@@ -193,14 +216,7 @@ export class ReplayController {
     if (!session || segment.events.length === 0) return;
     const index = this.currentIndex ?? this.session.nextSegmentIndex();
     this.currentIndex = null;
-    const imageBytes = this.recorder.images.bytes;
-    if (imageBytes)
-      guarded("images", () =>
-        sessionStorage.setItem(
-          IMAGE_BYTES_KEY,
-          JSON.stringify([session.id, imageBytes]),
-        ),
-      );
+    this.persistImageBytes(session.id);
     const payload: RecordingSegment = {
       sessionId: session.id,
       segmentIndex: index,
@@ -223,6 +239,17 @@ export class ReplayController {
       this.bufferedBytes += bytes;
       this.trim();
     }
+  }
+
+  private persistImageBytes(sessionId: string): void {
+    const imageBytes = this.recorder.images.bytes;
+    if (imageBytes)
+      guarded("images", () =>
+        sessionStorage.setItem(
+          IMAGE_BYTES_KEY,
+          JSON.stringify([sessionId, imageBytes]),
+        ),
+      );
   }
 
   private trim(): void {
