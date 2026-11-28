@@ -3,6 +3,7 @@
 //
 //   tools/bin/benchrun taskset -c 2,3 node fieldtest/harness/loadtest.mjs --campaign <id> --round <n>
 //        [--variants off,off2,core,buffer,stream,stream-img] [--device phone] [--gateway URL --ledger-dir DIR]
+//        [--seed N] [--platform web@ci] [--results-root DIR]
 //
 // A round loads the app once in every variant, in an order drawn from plan.json's seed and the round number. Each
 // load: a new browser process (cold, empty cache, clean SDK state), CDP network conditions of 9 Mbit/s down and
@@ -17,16 +18,28 @@ import { contextOptions, DEVICES, launchChromium } from "./lib/chrome.mjs";
 import { makeRng } from "../app/src/rng.ts";
 import { gateway } from "./lib/gateway.mjs";
 import { ensureDist, startServer, DEFAULT_PORT } from "./serve.mjs";
-import { HARNESS_DIR, hex4, mkdirp, parseArgs, readJson, round, SFT_DIR, sleep, TOOLS_DIR, writeJson } from "./lib/util.mjs";
+import { GATEWAY_TOOLS, HARNESS_DIR, hex4, mkdirp, parseArgs, readJson, REPO_DIR, round, SFT_DIR, sleep, writeJson } from "./lib/util.mjs";
 
 const { journeyHash, fixturesHash } = await import("./lib/hashes.mjs");
 const args = parseArgs(process.argv.slice(2), { defaults: { variants: "off,off2,core,buffer,stream,stream-img", device: "phone", round: "1" }, flags: ["retry"] });
 const GATEWAY = (args.gateway ?? process.env.FM_GATEWAY ?? "http://127.0.0.1:18190").replace(/\/+$/, "");
 process.env.FM_GATEWAY = GATEWAY;
 const ledgerDir = args["ledger-dir"] ?? process.env.FM_LEDGER_DIR ?? null;
-const platform = args.device === "phone" ? "web" : `web@${args.device}`;
+const platform = args.platform ?? (args.device === "phone" ? "web" : `web@${args.device}`);
 const campaignDir = path.join(args["results-root"] ?? path.join(SFT_DIR, "results"), args.campaign);
-const plan = readJson(path.join(SFT_DIR, "results", args.campaign, "plan.json"), { seed: 1 });
+// --seed (a CI run, ci.mjs), else the campaign's plan.json.
+const plan = args.seed !== undefined ? { seed: Number(args.seed) >>> 0 } : readJson(path.join(SFT_DIR, "results", args.campaign, "plan.json"), { seed: 1 });
+/** The SDK the app was built with: FM_SDK_COMMIT on a CI run, else this checkout's commit. */
+function sdkCommit() {
+  if (process.env.FM_SDK_COMMIT) return { commit: process.env.FM_SDK_COMMIT, dirty: false };
+  try {
+    const commit = execFileSync("git", ["-C", REPO_DIR, "rev-parse", "--short", "HEAD"], { encoding: "utf8" }).trim();
+    const dirty = execFileSync("git", ["-C", REPO_DIR, "status", "--porcelain", "--", "packages"], { encoding: "utf8" }).trim() !== "";
+    return { commit, dirty };
+  } catch {
+    return { commit: "unknown", dirty: null };
+  }
+}
 const device = DEVICES[args.device];
 const NETWORK = { offline: false, latency: 170, downloadThroughput: 9e6 / 8, uploadThroughput: -1 };
 const roundNo = Number(args.round);
@@ -74,9 +87,10 @@ async function oneLoad(variant, order) {
   if (ledgerDir) {
     await gateway.quiet(runId, 3000, 30000).catch(() => {});
     try {
-      execFileSync(process.execPath, [path.join(TOOLS_DIR, "gateway/ledger.mjs"), "export", "--ledger", ledgerDir, "--run", runId, "--to", outDir, "--no-bodies"], { stdio: "pipe", timeout: 60000 });
+      execFileSync(process.execPath, [path.join(GATEWAY_TOOLS, "ledger.mjs"), "export", "--ledger", ledgerDir, "--run", runId, "--to", outDir, "--no-bodies"], { stdio: "pipe", timeout: 60000 });
     } catch {}
   }
+  const sdk = sdkCommit();
   const flags = [];
   if (process.env.BENCHRUN_STATE === "noisy") flags.push("noisy");
   const valid = !!ready && !!fully;
@@ -105,6 +119,7 @@ async function oneLoad(variant, order) {
       "M-NET-3": round(sdkBytes / 1024, 1),
     },
     units: "M-ST in ms from navigation start; M-NET-3 KB transferred for sdk-* chunks",
+    build: { sdkCommit: sdk.commit, sdkDirty: sdk.dirty, dist: `dist-${dist}` },
     network: NETWORK,
     journeyHash: journeyHash(),
     fixturesHash: fixturesHash(),

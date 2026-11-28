@@ -14,7 +14,7 @@ on:
         options: [smoke, plan]
         default: smoke
       scenarios:
-        description: 'plan mode: scenarios, comma-separated (S0..S6), one job each'
+        description: 'plan mode: scenarios, comma-separated (S1..S6; S0 is the startup procedure, 10 rounds), one job each'
         type: string
         default: 'S1'
       variants:
@@ -27,6 +27,10 @@ on:
         default: '1'
       evidence:
         description: 'plan mode: record the screen and take checkpoint screenshots in every run'
+        type: boolean
+        default: false
+      evidence_run:
+        description: 'plan mode: also one S6 stream-img evidence run, as a job of its own'
         type: boolean
         default: false
       campaign:
@@ -55,6 +59,7 @@ jobs:
         env:
           FM_MODE: ${{ inputs.mode }}
           FM_SCENARIOS: ${{ inputs.scenarios }}
+          FM_EVIDENCE_RUN: ${{ inputs.evidence_run }}
         run: |
           if [ "$FM_MODE" = smoke ]; then
             list='["S1","S6"]'
@@ -62,6 +67,7 @@ jobs:
             list=$(node -e 'const s = process.env.FM_SCENARIOS.split(",").map((x) => x.trim()).filter(Boolean);
               const bad = s.filter((x) => !/^S[0-6]$/.test(x));
               if (bad.length || !s.length) { console.error("scenarios must be S0..S6: " + bad.join(",")); process.exit(1); }
+              if (process.env.FM_EVIDENCE_RUN === "true") s.push("S6-evidence");
               console.log(JSON.stringify(s));')
           fi
           echo "list=$list" >> "$GITHUB_OUTPUT"
@@ -159,7 +165,11 @@ jobs:
       - name: Runs
         run: |
           echo "runner: $(nproc) cores, $(free -m | awk '/Mem:/ {print $2}') MB, node $(node --version), SDK $FM_SDK_COMMIT"
-          node fieldtest/harness/ci.mjs --mode "$FM_MODE" --scenario "$FM_SCENARIO" --variants "$FM_VARIANTS" \
+          mode="$FM_MODE"
+          scenario="$FM_SCENARIO"
+          # The evidence run of a plan, a job of its own.
+          if [ "${scenario%-evidence}" != "$scenario" ]; then mode=evidence; scenario="${scenario%-evidence}"; fi
+          node fieldtest/harness/ci.mjs --mode "$mode" --scenario "$scenario" --variants "$FM_VARIANTS" \
             --repetitions "$FM_REPETITIONS" --evidence "$FM_EVIDENCE" --seed "$FM_SEED" \
             --campaign "$FM_CAMPAIGN" --results "$OUT" --ledger "$OUT/ledger"
 
