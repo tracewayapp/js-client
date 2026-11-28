@@ -101,10 +101,16 @@ jobs:
         with:
           node-version: '24'
 
-      - name: ffmpeg (the evidence runs' screen video)
+      # ffmpeg for the evidence runs' screen video, and the fonts of the workstation that checks the runs.
+      - name: ffmpeg and fonts
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ffmpeg
+          sudo apt-get install -y --no-install-recommends ffmpeg fontconfig \
+            fonts-liberation2 fonts-jetbrains-mono fonts-noto-color-emoji
+          mkdir -p ~/.config/fontconfig
+          cp fieldtest/harness/ci-fonts.conf ~/.config/fontconfig/fonts.conf
+          fc-cache -f > /dev/null
+          for f in system-ui sans-serif monospace emoji; do echo "$f: $(fc-match "$f")"; done
 
       - name: The SDK packages, built and packed
         run: |
