@@ -386,6 +386,13 @@ reference, as under `"wifi"`:
   recording and 128 KiB to a segment (below), and spends at most 16 ms on them per snapshot; what is left is added
   at the next snapshot.
 
+Where the browser allows it (a Worker with `OffscreenCanvas` and `createImageBitmap`), the scaling and encoding run
+in a Worker of the SDK's own, and the page's main thread only hands it each picture. The Worker also gzips the replay
+segments, with the browser's `CompressionStream`. At most 16 copies are made at a time; past that, a picture waits for
+the next snapshot instead of queueing. A page whose Content-Security-Policy does not allow `blob:` workers
+(`worker-src`), or a browser without these, gets the same work on the main thread. A page that is closing compresses
+its last segment at once, on the main thread. rrweb itself records on the main thread as always.
+
 The browser has no network type check: `"wifi"` behaves like the mobile SDKs on a metered network. Session events
 carry `traceway.replay.images` (the policy that applies, ceiling included) and `traceway.replay.image_bytes`.
 

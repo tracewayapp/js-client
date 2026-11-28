@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { gunzipSync, strFromU8 } from "fflate";
+import { gunzipSync, gzipSync, strFromU8, strToU8 } from "fflate";
 import { RecordingsTransport } from "./recordings.js";
 
 function response(
@@ -14,6 +14,33 @@ afterEach(() => {
 });
 
 describe("RecordingsTransport", () => {
+  it("compresses off the main thread when the browser can, and on it otherwise; a closing page's at once", async () => {
+    const bodies: string[] = [];
+    const fetchImpl = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      bodies.push(strFromU8(gunzipSync(init!.body as Uint8Array)));
+      return response(200);
+    });
+    // Stands for the SDK's Worker.
+    const worker = vi.fn(async (text: string) => gzipSync(strToU8(text)));
+    const transport = new RecordingsTransport("u", "t", fetchImpl, undefined, undefined, worker);
+    transport.send([{ sessionId: "s", segmentIndex: 0, events: [{ type: 4 }] }]);
+    await transport.flush();
+    expect(worker).toHaveBeenCalledOnce();
+    expect(JSON.parse(bodies[0]!).segments[0].segmentIndex).toBe(0);
+
+    // No Worker: the same body, compressed here.
+    const here = new RecordingsTransport("u", "t", fetchImpl, undefined, undefined, async () => null);
+    here.send([{ sessionId: "s", segmentIndex: 1, events: [{ type: 4 }] }]);
+    await here.flush();
+    expect(JSON.parse(bodies[1]!).segments[0].segmentIndex).toBe(1);
+
+    // A page that is closing cannot wait for the Worker's answer.
+    transport.send([{ sessionId: "s", segmentIndex: 2, events: [{ type: 4 }] }], { unloading: true });
+    expect(worker).toHaveBeenCalledOnce();
+    await vi.waitFor(() => expect(bodies).toHaveLength(3));
+    expect(JSON.parse(bodies[2]!).segments[0].segmentIndex).toBe(2);
+  });
+
   it("sends the accepted partial recording unchanged, including on retry", async () => {
     vi.useFakeTimers();
     const uploaded: string[] = [];

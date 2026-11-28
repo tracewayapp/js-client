@@ -1,5 +1,6 @@
 import type { eventWithTime } from "@rrweb/types";
 import { guarded } from "../guarded.js";
+import { offThread, type OffThread } from "./off-thread.js";
 
 /** The longest side of an inlined picture, in pixels: it is drawn at its displayed size, never larger. */
 const MAX_SIDE = 384;
@@ -8,8 +9,11 @@ const MAX_PNG_SIDE = 192;
 const MAX_IMAGE_BYTES = 48 * 1024;
 /** Encoded pictures kept for the next snapshots; the one used longest ago makes room for a new one. */
 const MAX_IMAGES = 128;
-/** Pictures of other origins read again at the same time; one more waits for the next snapshot. */
-const MAX_CORS_READS = 16;
+/** Copies being made at the same time (off the main thread, or of another origin read again with CORS); past it, a
+ * picture waits for the next snapshot instead of queueing. */
+const MAX_PENDING_COPIES = 16;
+/** How the Worker makes a copy: the limits `encode` applies on the main thread. */
+const LIMITS = { maxPngSide: MAX_PNG_SIDE, maxBytes: MAX_IMAGE_BYTES, quality: 0.45 };
 export const MAX_SESSION_IMAGE_BYTES = 4 * 1024 * 1024;
 
 interface SerializedNode {
@@ -169,6 +173,16 @@ export const loadWithCors: CorsImageLoader = (url, referrerPolicy) =>
     image.src = url;
   });
 
+/** The origin of an http(s) address, or null for another kind (data:, blob:) or one that does not parse. */
+function httpOrigin(source: string): string | null {
+  try {
+    const url = new URL(source, document.baseURI);
+    return url.protocol === "http:" || url.protocol === "https:" ? url.origin : null;
+  } catch {
+    return null;
+  }
+}
+
 interface Waiting {
   key: string;
   nodes: Array<{ attributes: Record<string, unknown>; segment?: ReplaySegmentImages }>;
@@ -182,8 +196,9 @@ interface Waiting {
  * page may not read is loaded once more, in CORS mode, into an image of the SDK's own (`loadCors`): when its server
  * allows CORS, the copy goes into the nodes that wait for it while their segment is still recorded, and into the
  * next snapshots; otherwise it stays a URL reference, and that origin is not asked again. A masked or blanked image
- * is serialized without its `src` and is skipped. At most `budgetMs` of encoding per recorder event; an image left
- * over is encoded at the next snapshot.
+ * is serialized without its `src` and is skipped. Where the browser allows it (`offThread`), the scaling and encoding
+ * run in the SDK's Worker and the main thread only hands it the picture; otherwise they run here. At most `budgetMs`
+ * of this per recorder event, and at most 16 copies at a time; a picture left over is copied at the next snapshot.
  */
 export class ImageInliner {
   /** What this session's recording carries of pictures; past 4 MiB, images stay URL references. */
@@ -193,7 +208,7 @@ export class ImageInliner {
   private canvas: HTMLCanvasElement | null = null;
   /** The `<style>` elements of the recording and their text nodes: rrweb does not mark the text as CSS. */
   private readonly styleIds = new Set<number>();
-  /** Pictures of other origins being loaded with CORS, by the identity of the page's image. */
+  /** Copies being made off the main thread or loaded with CORS, by the identity of the page's image. */
   private readonly reading = new Map<object, Waiting>();
   /** Origins whose server did not allow CORS: the browser logs each refused request, so it is asked once. */
   private readonly refused = new Set<string>();
@@ -202,6 +217,7 @@ export class ImageInliner {
     private readonly element: (id: number) => Node | null,
     private readonly budgetMs = 16,
     private readonly loadCors: CorsImageLoader = loadWithCors,
+    private readonly offload: Pick<OffThread, "pictures" | "picture"> = offThread,
   ) {}
 
   // A new resource load invalidates the identity even if the same element still has the same URL.
@@ -358,6 +374,11 @@ export class ImageInliner {
         return;
       }
       if (performance.now() > until) return;
+      if (key !== null && guarded("images", () => this.offload.pictures(), false)) {
+        // The node gets the copy when it arrives; with too many being made, the next snapshot tries again.
+        if (this.copyOffThread(img, source, width, height, id, key)) this.reading.get(id)?.nodes.push({ attributes, segment });
+        return;
+      }
       const encoded = this.encode(img, width, height);
       if (encoded === null && key !== null && this.readWithCors(source, img.referrerPolicy, width, height, id, key)) {
         // The node gets the copy when it arrives; with too many loading, the next snapshot tries again.
@@ -392,28 +413,55 @@ export class ImageInliner {
    * too many are, in which case the next snapshot tries it again.
    */
   private readWithCors(source: string, referrerPolicy: string, width: number, height: number, id: object, key: string): boolean {
-    let origin: string;
-    try {
-      const url = new URL(source, document.baseURI);
-      if (url.protocol !== "http:" && url.protocol !== "https:") return false;
-      origin = url.origin;
-    } catch {
-      return false;
-    }
-    if (this.refused.has(origin)) return false;
-    if (this.reading.size >= MAX_CORS_READS) return true;
+    const origin = httpOrigin(source);
+    if (origin === null || this.refused.has(origin)) return false;
+    if (this.reading.size >= MAX_PENDING_COPIES) return true;
+    return this.later(id, key, async () => {
+      const copy = await this.loadCors(source, referrerPolicy);
+      const url = copy ? this.encode(copy, width, height) : null;
+      if (url === null) this.refused.add(origin);
+      return url ?? "";
+    });
+  }
+
+  /**
+   * Makes the copy in the SDK's Worker. A picture of another origin that the page loaded without `crossorigin` taints
+   * anything it is drawn on, so its CORS copy is read at once; another one goes as it is, and is read with CORS only
+   * when the Worker finds it tainted. False when nothing could start; true when it is under way or deferred.
+   */
+  private copyOffThread(img: HTMLImageElement, source: string, width: number, height: number, id: object, key: string): boolean {
+    if (this.reading.size >= MAX_PENDING_COPIES) return true;
+    const origin = httpOrigin(source);
+    const foreign = origin !== null && origin !== location.origin && img.crossOrigin === null;
+    return this.later(id, key, async () => {
+      if (!foreign) {
+        const made = await this.offload.picture(img, width, height, LIMITS);
+        if ("url" in made) return made.url;
+        if ("failed" in made) return undefined;
+      }
+      if (origin === null || this.refused.has(origin)) return "";
+      const copy = await this.loadCors(source, img.referrerPolicy);
+      const made = copy ? await this.offload.picture(copy, width, height, LIMITS) : { tainted: true as const };
+      if ("tainted" in made) this.refused.add(origin);
+      return "url" in made ? made.url : "tainted" in made ? "" : undefined;
+    });
+  }
+
+  /**
+   * Runs `make`, and puts its copy into the nodes waiting for it while their segment is still recorded, and into the
+   * cache for the next snapshots: "" when there is none, undefined to try again at the next snapshot.
+   */
+  private later(id: object, key: string, make: () => Promise<string | undefined>): boolean {
     const waiting: Waiting = { key, nodes: [] };
     this.reading.set(id, waiting);
-    const done = (copy: HTMLImageElement | null) =>
+    const done = (url: string | undefined) =>
       guarded("images", () => {
         if (this.reading.get(id) === waiting) this.reading.delete(id);
-        const url = copy ? this.encode(copy, width, height) : null;
-        if (url === null) this.refused.add(origin);
-        this.remember(id, key, url ?? "");
-        if (!url) return;
-        for (const { attributes, segment } of waiting.nodes) if (!segment?.closed) this.place(attributes, url, segment);
+        if (url === undefined) return;
+        this.remember(id, key, url);
+        if (url) for (const { attributes, segment } of waiting.nodes) if (!segment?.closed) this.place(attributes, url, segment);
       });
-    const started = guarded("images", () => (void this.loadCors(source, referrerPolicy).then(done, () => done(null)), true), false);
+    const started = guarded("images", () => (void make().then(done, () => done(undefined)), true), false);
     if (!started) this.reading.delete(id);
     return started;
   }

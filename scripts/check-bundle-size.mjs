@@ -10,9 +10,10 @@ const budgets = [
   // the app's router, the web vitals instrumentation with its stable element selector (the Browser SIG one it
   // replaces was a dependency, outside this file), `log()`, the replay's traceway-mask / traceway-blank selectors and
   // the masking of what rrweb misses inside them, the screen keys with `recordNavigation`, `tracer()`, and the
-  // `replay.images` policy with its image inliner, which loads pictures of other origins once more with CORS. The
-  // build strips comments (scripts/strip-comments.mjs).
-  { file: "packages/frontend/dist/index.mjs", maxKb: 47 },
+  // `replay.images` policy with its image inliner, which loads pictures of other origins once more with CORS, and the
+  // Worker (inline source) that makes picture copies and gzips segments off the main thread. The build strips
+  // comments (scripts/strip-comments.mjs).
+  { file: "packages/frontend/dist/index.mjs", maxKb: 49 },
   { file: "packages/opamp/dist/index.mjs", maxKb: 6 },
   // The jQuery CDN build carries the whole browser SDK, rrweb included, like the frontend IIFE.
   { file: "packages/jquery/dist/traceway-jquery.iife.global.js", maxKb: 146 },

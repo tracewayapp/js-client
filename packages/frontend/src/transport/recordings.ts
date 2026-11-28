@@ -1,4 +1,5 @@
 import { gzipSync, strToU8 } from "fflate";
+import { offThread } from "../replay/off-thread.js";
 
 export interface RecordingSegment {
   /** The `traceway.exception.id` of the exception this segment is a clip of. */
@@ -44,6 +45,8 @@ export class RecordingsTransport {
     private readonly fetchImpl: typeof fetch = (...args) => fetch(...args),
     private readonly admit: (segment: RecordingSegment, serialized: string) => boolean = () => true,
     private readonly onFailure: () => void = () => {},
+    /** Gzip off the main thread; null when this browser cannot, and then it is done here. */
+    private readonly gzipOffThread: (text: string) => Promise<Uint8Array | null> = (text) => offThread.gzip(text),
   ) {}
 
   send(
@@ -157,7 +160,7 @@ export class RecordingsTransport {
     batch.attempts++;
     let response: Response;
     try {
-      response = await this.request(this.encode(batch.segments), keepalive);
+      response = await this.request(await this.compress(batch.segments), keepalive);
     } catch {
       return this.retryDelay(batch, null);
     }
@@ -186,8 +189,36 @@ export class RecordingsTransport {
     this.onFailure();
   }
 
+  /** For a page that is closing: at once, in this task, since a Worker's answer may never come. */
   private encode(segments: string[]): Uint8Array {
-    return gzipSync(strToU8('{"segments":[' + segments.join(",") + ']}'));
+    return gzipSync(strToU8(this.body(segments)));
+  }
+
+  /**
+   * Off the main thread where the browser allows it: in the SDK's Worker, else with the browser's own
+   * `CompressionStream` here, which is native and faster than gzip in JavaScript, else as `encode`.
+   */
+  private async compress(segments: string[]): Promise<Uint8Array> {
+    const text = this.body(segments);
+    try {
+      const gzipped = await this.gzipOffThread(text);
+      if (gzipped) return gzipped;
+    } catch {
+      // Done here instead.
+    }
+    try {
+      if (typeof CompressionStream === "function")
+        return new Uint8Array(
+          await new Response(new Blob([text]).stream().pipeThrough(new CompressionStream("gzip"))).arrayBuffer(),
+        );
+    } catch {
+      // Then in JavaScript.
+    }
+    return gzipSync(strToU8(text));
+  }
+
+  private body(segments: string[]): string {
+    return '{"segments":[' + segments.join(",") + "]}";
   }
 
   private request(body: Uint8Array, keepalive: boolean): Promise<Response> {
