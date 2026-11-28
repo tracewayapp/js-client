@@ -131,7 +131,8 @@ All ten workspace packages move to 2.1.0 together, as the repo releases them: th
   a slow phone) at every segment start. A snapshot slower than the segment no longer starts another one.
 - Streaming, an exception's replay clip is uploaded on its own, as on the mobile SDKs. It used to go up under the
   index of the segment in progress, which the server stored under the same name when the segment completed: the
-  issue then showed the whole segment instead of its clip.
+  issue then showed the whole segment instead of its clip. The clip still counts against its session's
+  `traceway.collection.*` budget.
 - The replay upload queue holds at most 20 batches; dropped ones are counted in `traceway.replay.failed_segments`.
   Checkpoints over 512 KiB go to IndexedDB only, not to session storage.
 - `metric()` ignores NaN, negative and non-number values.

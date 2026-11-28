@@ -414,6 +414,21 @@ describe("TracewayFrontendClient", () => {
     expect(events(records, "traceway.session.update")).toHaveLength(1);
   });
 
+  it("charges an exception's clip that carries no session id to the session it was recorded in", () => {
+    // Streaming, a clip goes up with only its exceptionId. Counted under no session, it reset the session's
+    // traceway.collection.* counters, and the next segment overwrote what had been saved of them.
+    start();
+    const sessionId = client.currentSessionId()!;
+    expect(sessionId).toBeTruthy();
+    const recordings = (client as any).recordings;
+    const counted = () => (client as any).collectionBudget.snapshot()["traceway.collection.events"];
+    recordings.send([{ sessionId, segmentIndex: 0, events: [{}, {}] }]);
+    recordings.send([{ exceptionId: "0195f2a0-0000-7000-8000-00000000c11b", events: [{}, {}, {}] }]);
+    recordings.send([{ sessionId, segmentIndex: 1, events: [{}] }]);
+    recordings.discard();
+    expect(counted()).toBe(6);
+  });
+
   it("tells the session which picture policy its replay records under (§14.5)", async () => {
     start({ collection: { replay: { images: "off" } } });
     const [sessionStart] = events(await exported(), "session.start");
