@@ -362,11 +362,13 @@ keeps its box size in the replay, so the layout does not shift.
 With `"always"`, an `<img>` gets a copy in the recording when all of these hold; any other picture stays a URL
 reference, as under `"wifi"`:
 
-- **It is recorded loaded and shown.** It is outside `traceway-mask` and `traceway-blank`, and it has loaded and is
-  shown (a width and height above 0) when rrweb records it: in the snapshot that starts each replay segment (every
-  30 s by default) or when the page adds it. One that finishes loading after the page added it, or whose `src`
-  changes, gets its copy at the next snapshot. Other kinds of pictures (CSS backgrounds, `<video>` posters, SVG
-  `<image>`) never get one.
+- **It is in a snapshot, loaded and shown.** Copies go into full snapshots only: the one that starts each replay
+  segment (every 30 s by default), and the one taken when a session opens again or a hidden page comes back. The
+  picture is outside `traceway-mask` and `traceway-blank`, and has loaded and is shown (a width and height above 0)
+  at that moment. A picture the page adds or changes later keeps its URL until the next snapshot: when rrweb's player
+  seeks (the dashboard opens a replay at its end), it cannot rebuild a copy in the nodes a change adds, and would
+  lose the rest of that change. Other kinds of pictures (CSS backgrounds, `<video>` posters, SVG `<image>`) never
+  get one.
 - **The SDK may read its pixels.** That is a picture of the page's own origin, a `data:` or `blob:` URL, or one the
   page loaded with `crossorigin` from a server that allows CORS. Any other picture of another origin (a CDN, say)
   is loaded once more by the SDK, in CORS mode, into an image of its own that never joins the page: it gets a copy
@@ -381,14 +383,14 @@ reference, as under `"wifi"`:
   side (never JPEG, which would replay its transparent pixels as black), any other as JPEG at quality 0.45 at most
   384 px. One larger than 48 KiB is tried once at half the size and otherwise left as a URL. The SDK keeps up to 128
   pictures for the next snapshots (the one used longest ago makes room), adds at most 4 MiB of them to a session's
-  recording and 128 KiB to a segment (below), and spends at most 16 ms on them per recorded change; what is left is
-  added at the next snapshot.
+  recording and 128 KiB to a segment (below), and spends at most 16 ms on them per snapshot; what is left is added
+  at the next snapshot.
 
 The browser has no network type check: `"wifi"` behaves like the mobile SDKs on a metered network. Session events
 carry `traceway.replay.images` (the policy that applies, ceiling included) and `traceway.replay.image_bytes`.
 
 With `"always"`, a replay segment holds at most 128 KiB (131,072 characters) of these copies, counting every
-occurrence of a copy in a snapshot or update. A segment that would go over it loses the copies and nothing else:
+occurrence of a copy in its snapshot. A segment that would go over it loses the copies and nothing else:
 the URL references (`src`, `srcset`, `poster`, SVG `href`) stay, so that segment replays exactly as it would under
 `"wifi"`. A partial clip already queued for an earlier exception keeps the copies it held at the time. The next
 segment starts with its own allowance.

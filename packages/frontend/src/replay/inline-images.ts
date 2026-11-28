@@ -175,8 +175,8 @@ interface Waiting {
 }
 
 /**
- * `replay.images = "always"`: puts a small copy of each `<img>` of the page into the recording, as rrweb's
- * `rr_dataURL`, which the replay shows instead of loading the URL. It runs on the nodes rrweb has just serialized, so
+ * `replay.images = "always"`: puts a small copy of each `<img>` of the page into the recording's full snapshots, as
+ * rrweb's `rr_dataURL`, which the replay shows instead of loading the URL. It runs on the nodes rrweb has just serialized, so
  * the page's own images are never touched: no `crossOrigin` is set on them, as rrweb's `inlineImages` does, which
  * would load them again and break those whose server sends no CORS headers. A picture from another origin that the
  * page may not read is loaded once more, in CORS mode, into an image of the SDK's own (`loadCors`): when its server
@@ -223,10 +223,16 @@ export class ImageInliner {
     this.canvas = null;
   }
 
-  /** Remove page-supplied inline pictures before storing the event. Only bounded SDK encodings can accompany it. */
+  /**
+   * Remove page-supplied inline pictures before storing the event. Only bounded SDK encodings can accompany it, and
+   * only in a full snapshot: when rrweb's player seeks, it rebuilds the nodes a mutation adds in its virtual DOM,
+   * where an `<img>` with `rr_dataURL` throws and the rest of that mutation is lost. A picture a mutation adds keeps
+   * its URL, and the next snapshot has its copy.
+   */
   inline(event: eventWithTime, capture = true, segment?: ReplaySegmentImages): void {
     const until = performance.now() + this.budgetMs;
-    this.sanitize(event, capture ? (node, src) => this.image(node, src, until, segment) : undefined, segment);
+    const snapshot = capture && event.type === 2;
+    this.sanitize(event, snapshot ? (node, src) => this.image(node, src, until, segment) : undefined, segment);
   }
 
   sanitize(

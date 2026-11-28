@@ -555,13 +555,18 @@ describe("ImageInliner", () => {
     expect(drawn).toEqual([]);
   });
 
-  it("adds pictures to the nodes a mutation adds", () => {
+  it("adds no picture to the nodes a mutation adds, which rrweb's player cannot rebuild when it seeks; the next snapshot has it", () => {
     const added = picture([120, 80]);
-    setup([added]).inline({
+    const inliner = setup([added]);
+    inliner.inline({
       type: 3,
       timestamp: Date.now(),
       data: { source: 0, adds: [{ parentId: 2, nextId: null, node: { type: 2, id: 99, tagName: "div", attributes: {}, childNodes: [added.node] } }], removes: [], texts: [], attributes: [] },
     } as unknown as eventWithTime);
+    expect(added.node.attributes.rr_dataURL).toBeUndefined();
+    expect(added.node.attributes.src).toBe(added.img.getAttribute("src"));
+    expect(drawn).toEqual([]);
+    inliner.inline(snapshot([added]));
     expect(added.node.attributes.rr_dataURL).toMatch(/^data:image\/jpeg/);
   });
 });

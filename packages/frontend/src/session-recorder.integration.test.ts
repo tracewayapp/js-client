@@ -327,17 +327,23 @@ describe("replay.images with the real recorder (§14.5)", () => {
       <picture><source srcset="https://cdn.other.test/art.webp"><img src="https://cdn.other.test/art.jpg"></picture>
       <video poster="https://cdn.other.test/poster.jpg"></video>
       <svg><image href="https://cdn.other.test/map.png"></image></svg>`;
-    document.body.append(photo());
+    document.body.append(photo(), photo());
     recorder = new SessionRecorder();
     await recorder.start({ images: "always" });
     const images = () => serializedElements(recorder!.getClipEvents()).filter(n => n.tagName === "img");
     const copies = () => images().filter(n => n.attributes.rr_dataURL);
-    document.body.append(photo());
-    await vi.waitFor(() => expect(copies()).toHaveLength(2));
+    expect(copies()).toHaveLength(2);
     expect(recorder.images.bytes).toBe(128 * 1024);
-
+    // A picture the page adds later keeps its URL: copies go into snapshots only.
     document.body.append(photo());
     await vi.waitFor(() => expect(images()).toHaveLength(5));
+    expect(copies()).toHaveLength(2);
+
+    // A snapshot of three: over the allowance.
+    recorder.stop();
+    recorder = new SessionRecorder();
+    await recorder.start({ images: "always" });
+    expect(images()).toHaveLength(5);
     const exported = JSON.stringify(recorder.peekCurrent()?.events);
     expect(exported).toContain("Order details");
     expect(exported).not.toContain(thumbnail.slice(0, 80));
@@ -408,11 +414,13 @@ describe("replay.images with the real recorder (§14.5)", () => {
       const late = loaded(document.createElement("img"), 100, 100);
       late.src = "https://app.test/late.jpg";
       document.body.append(late);
-      await vi.waitFor(() => {
-        const images = serializedElements(recorder!.getClipEvents()).filter((node) => node.tagName === "img");
-        expect(images.filter((node) => node.attributes.rr_dataURL)).toHaveLength(3);
-      });
-      const images = serializedElements(recorder.getClipEvents()).filter((node) => node.tagName === "img");
+      const recorded = () => serializedElements(recorder!.getClipEvents()).filter((node) => node.tagName === "img");
+      await vi.waitFor(() => expect(recorded().some((node) => node.attributes.src === "https://app.test/late.jpg")).toBe(true));
+      // Added after the snapshot: its URL only, which rrweb's player can rebuild when it seeks. The next snapshot
+      // has its copy.
+      expect(recorded().filter((node) => node.attributes.rr_dataURL)).toHaveLength(2);
+      recorder.startFresh();
+      const images = recorded();
       const bySrc = Object.fromEntries(images.map((node) => [String(node.attributes.src), node]));
       for (const src of ["photo", "art", "late"])
         expect(bySrc[`https://app.test/${src}.jpg`]!.attributes.rr_dataURL).toBe("data:image/jpeg;base64,AAAA");
@@ -424,7 +432,7 @@ describe("replay.images with the real recorder (§14.5)", () => {
         expect(img.hasAttribute("crossorigin")).toBe(false);
         expect(img.getAttribute("src")).toMatch(/^https:\/\/app\.test\//);
       }
-      expect(recorder.images.bytes).toBe(3 * "data:image/jpeg;base64,AAAA".length);
+      expect(recorder.images.bytes).toBe(5 * "data:image/jpeg;base64,AAAA".length);
     } finally {
       vi.restoreAllMocks();
     }

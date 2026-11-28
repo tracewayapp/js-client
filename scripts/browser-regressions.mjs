@@ -396,8 +396,6 @@ try {
           const tab = await photoContext.newPage();
           await tab.goto(origin);
           const session = await tab.evaluate(async (count) => {
-            Traceway.init({ token: "browser", baseUrl: location.origin, collection: { replay: { images: "always" } } });
-            await Traceway.refreshConfig();
             const canvas = document.createElement("canvas");
             canvas.width = canvas.height = 256;
             const ctx = canvas.getContext("2d");
@@ -427,6 +425,10 @@ try {
               document.body.append(img);
               await new Promise(requestAnimationFrame);
             }
+            // Copies go into snapshots only: the first one has these pictures.
+            Traceway.init({ token: "browser", baseUrl: location.origin, collection: { replay: { images: "always" } } });
+            await Traceway.refreshConfig();
+            await new Promise((resolve) => setTimeout(resolve, 300));
             if (count > 1) await lazyImage("lazy-after-cap");
             Traceway.captureException(new Error("image allowance fixture"));
             await Traceway.flush();
@@ -490,15 +492,18 @@ try {
       for (const start = Date.now(); Date.now() - start < 10_000; await tab.waitForTimeout(50))
         if (corsReads(corsPictures).length && corsReads(plainPictures).length) break;
       await tab.waitForTimeout(300);
-      // A refused origin is not asked again: the browser logs every refused request on the console.
+      // A refused origin is not asked again: the browser logs every refused request on the console. A picture the
+      // page adds gets its copy at the next snapshot, here the one a restart of the recorder takes.
       await tab.evaluate(async (src) => {
         const img = new Image();
         img.alt = "cors-refused-later";
         img.src = src;
         await img.decode();
         document.body.append(img);
-        await new Promise((resolve) => setTimeout(resolve, 300));
       }, `${plainPictures.origin}/later.png`);
+      document = { replay: { images: "always", maskAllInputs: false } };
+      await tab.evaluate(() => Traceway.refreshConfig());
+      await tab.waitForTimeout(1000);
       const session = await tab.evaluate(async () => {
         Traceway.captureException(new Error("cross-origin pictures"));
         await Traceway.flush();
@@ -517,6 +522,10 @@ try {
       }
       const byAlt = (alt) => images.filter((node) => node.attributes.alt === alt);
       assert(byAlt("cors-allowed").length > 0 && byAlt("cors-refused").length > 0 && byAlt("cors-refused-later").length > 0);
+      assert(
+        clip.some((segment) => segment.events.some((event) => event.type === 2 && JSON.stringify(event).includes('"alt":"cors-refused-later"'))),
+        "the restarted recording's snapshot has the later picture",
+      );
       for (const node of byAlt("cors-allowed")) {
         assert.match(String(node.attributes.rr_dataURL), /^data:image\/(jpeg|png);base64,/, "no copy of a picture whose server allows CORS");
         assert.equal(node.attributes.src, `${corsPictures.origin}/photo.png`);
@@ -525,7 +534,7 @@ try {
         assert.equal(node.attributes.rr_dataURL, undefined);
         assert.match(String(node.attributes.src), new RegExp("^" + plainPictures.origin));
       }
-      assert.equal(corsReads(corsPictures).length, 1);
+      assert(corsReads(corsPictures).length >= 1);
       assert.deepEqual(
         plainPictures.requests.filter((request) => request.path.endsWith(".png")),
         [
@@ -542,6 +551,56 @@ try {
       );
     } finally {
       await pictureContext.close();
+      document = previousConfig;
+    }
+  });
+  await check("a replay opened at its end keeps what the page added after the snapshot next to a picture", async () => {
+    // rrweb's player rebuilds the nodes a mutation adds in its virtual DOM when it seeks, where an <img> with
+    // rr_dataURL throws, and the rest of that mutation is lost. The dashboard opens a replay at its last frame.
+    const previousConfig = document;
+    document = { replay: { images: "always" } };
+    const seekContext = await browser.newContext();
+    try {
+      const tab = await seekContext.newPage();
+      tab.on("pageerror", (error) => errors.push(error.message));
+      await tab.goto(origin);
+      const session = await tab.evaluate(async () => {
+        Traceway.init({ token: "browser", baseUrl: location.origin, collection: { replay: { images: "always" } } });
+        await Traceway.refreshConfig();
+        // Recording, with its first snapshot taken.
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        const canvas = document.createElement("canvas");
+        canvas.width = 120;
+        canvas.height = 80;
+        const context = canvas.getContext("2d");
+        context.fillStyle = "#3a7";
+        context.fillRect(0, 0, 120, 80);
+        const img = new Image();
+        img.alt = "added-picture";
+        img.src = URL.createObjectURL(await new Promise((resolve) => canvas.toBlob(resolve, "image/png")));
+        await img.decode();
+        const card = document.createElement("section");
+        card.append(img, Object.assign(document.createElement("p"), { textContent: "added-after-snapshot" }));
+        document.body.append(card);
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        Traceway.captureException(new Error("open the replay at its end"));
+        await Traceway.flush();
+        return Traceway.currentSessionId();
+      });
+      const events = recordings.filter((segment) => segment.sessionId === session).flatMap((segment) => segment.events);
+      assert(JSON.stringify(events).includes("added-after-snapshot"), "the added card was not recorded");
+      const playback = await seekContext.newPage();
+      await playback.addScriptTag({ url: origin + "/rrweb.js" });
+      const frame = await playback.evaluateHandle((events) => {
+        const player = new rrweb.Replayer(events, { root: document.body, showWarning: false });
+        player.pause(events.at(-1).timestamp - events[0].timestamp + 1);
+        return player.iframe;
+      }, events);
+      const replay = await frame.asElement().contentFrame();
+      await expect(replay.getByText("added-after-snapshot")).toBeVisible();
+      await expect(replay.locator('img[alt="added-picture"]')).toHaveCount(1);
+    } finally {
+      await seekContext.close();
       document = previousConfig;
     }
   });

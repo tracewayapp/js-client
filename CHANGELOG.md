@@ -57,9 +57,9 @@ All ten workspace packages move to 2.1.0 together, as the repo releases them: th
   SDKs' `error`, the value thrown or passed to `captureException` (undefined for a message), and `isMessage`, so
   `beforeCapture: (e) => !(e.error instanceof PaymentDeclined)` works.
 - The replay honours `replay.images` (default `"wifi"`): `"off"` records pictures as empty boxes of their size,
-  `"wifi"` keeps URL references, `"always"` also adds small copies of the `<img>` pictures the SDK may read (displayed
-  size, at most 384 px, JPEG 0.45, at most 48 KiB each, 128 kept, 4 MiB per session) without touching the page's own
-  `<img>` elements. That is a picture of the page's origin, and one of another origin (a CDN) whose server allows
+  `"wifi"` keeps URL references, `"always"` also adds small copies of the `<img>` pictures the SDK may read to the
+  replay's full snapshots (displayed size, at most 384 px, JPEG 0.45, at most 48 KiB each, 128 kept, 4 MiB per
+  session) without touching the page's own `<img>` elements. That is a picture of the page's origin, and one of another origin (a CDN) whose server allows
   CORS: the SDK loads it once more, in CORS mode, into an image of its own, and uses that copy. A server without CORS
   headers keeps its pictures as URLs; the browser logs one CORS error for its origin, which the SDK asks no more. A picture with transparency is never JPEG, which would replay it as a black box: it is PNG at
   most 192 px. A replay segment holds at most 128 KiB (131,072 characters) of copies: a segment that would go over
@@ -133,6 +133,10 @@ All ten workspace packages move to 2.1.0 together, as the repo releases them: th
   index of the segment in progress, which the server stored under the same name when the segment completed: the
   issue then showed the whole segment instead of its clip. The clip still counts against its session's
   `traceway.collection.*` budget.
+- With `replay.images: "always"`, picture copies go into full snapshots only. A copy in the nodes a change adds made
+  rrweb's player, when it seeks (the dashboard opens a replay at its end), lose the rest of that change: what the
+  page added after a segment started was missing from the replay. A picture added later keeps its URL until the
+  next snapshot.
 - The replay upload queue holds at most 20 batches; dropped ones are counted in `traceway.replay.failed_segments`.
   Checkpoints over 512 KiB go to IndexedDB only, not to session storage.
 - `metric()` ignores NaN, negative and non-number values.
