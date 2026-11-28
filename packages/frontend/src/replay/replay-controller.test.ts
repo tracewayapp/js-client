@@ -109,6 +109,44 @@ describe("ReplayController", () => {
     session.stop();
   });
 
+  it("streaming, uploads an exception's clip on its own: the segment it is part of never overwrites it", async () => {
+    // The server stores a segment under its session and index: an upload under the index of the segment in progress
+    // is replaced when that segment completes, and the exception would show the whole segment.
+    const exceptionId = "0195f2a0-0000-7000-8000-00000000c11b";
+    const { sent, session, replay } = setup();
+    await started(replay, "stream");
+    const t0 = Date.now();
+    emit!({ type: 4, timestamp: t0, data: {} });
+    emit!({ type: 2, timestamp: t0, data: {} });
+    emit!({ type: 3, timestamp: t0 + 1_000, data: { source: 2 } });
+    replay.flush(30_000, exceptionId);
+    expect(sent).toHaveLength(1);
+    const [clip] = sent[0]!;
+    expect(clip).toEqual({
+      exceptionId,
+      events: [
+        { type: 4, timestamp: t0, data: {} },
+        { type: 2, timestamp: t0, data: {} },
+        { type: 3, timestamp: t0 + 1_000, data: { source: 2 } },
+      ],
+      startedAt: new Date(t0).toISOString(),
+      endedAt: new Date(t0 + 1_000).toISOString(),
+    });
+
+    emit!({ type: 3, timestamp: t0 + 2_000, data: { source: 2 } });
+    emit!({ type: 3, timestamp: t0 + SEGMENT_MS, data: { source: 2 } });
+    expect(sent).toHaveLength(2);
+    const [segment] = sent[1]!;
+    expect(segment).toMatchObject({ sessionId: session.currentId(), segmentIndex: 0 });
+    expect(segment!.exceptionId).toBeUndefined();
+    expect(segment!.events).toHaveLength(5);
+    // The clip took no index: the segments' indices stay 0, 1, 2…
+    emit!({ type: 3, timestamp: Date.now() + 2 * SEGMENT_MS, data: { source: 2 } });
+    expect(sent[2]![0]).toMatchObject({ sessionId: session.currentId(), segmentIndex: 1 });
+    replay.stop();
+    session.stop();
+  });
+
   it("buffers segments and uploads them with the in-progress clip on flush", async () => {
     const { sent, session, replay } = setup();
     await started(replay, "buffer");

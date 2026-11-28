@@ -94,6 +94,10 @@ export class ReplayController {
   /**
    * Uploads the buffered segments that ended within the lookback window and
    * the in-progress segment as it stands, tagged as the clip of `exceptionId`.
+   * The in-progress segment goes up under the index it will complete with, and
+   * the server replaces that upload when it does. Streaming, an exception's
+   * clip is an upload of its own instead, as on the mobile SDKs: the session
+   * gets the segment when it completes, which would otherwise replace the clip.
    */
   flush(lookbackMs: number, exceptionId?: string, unloading = false): void {
     this.lastFlushSegments = 0;
@@ -118,7 +122,7 @@ export class ReplayController {
         startedAt: partial.startedAt,
         endedAt: partial.endedAt,
       };
-      if (session) {
+      if (session && !(exceptionId && this.mode === "stream")) {
         this.currentIndex ??= this.session.nextSegmentIndex();
         segment.sessionId = session.id;
         segment.segmentIndex = this.currentIndex;
