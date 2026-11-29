@@ -31,7 +31,8 @@ interface Pending {
 }
 
 /**
- * Posts OTLP/HTTP JSON to one endpoint, one request at a time, gzipped. A request the server could not take
+ * Posts OTLP/HTTP JSON to one endpoint, one request at a time, gzipped: by fflate here, or by React Native where
+ * it compresses a body itself (`nativeGzip`, Android). A request the server could not take
  * (no connection, 429, 5xx) is kept and sent again after 5, 30 and 120 seconds, then dropped; a request it
  * refused for good is dropped at once. The queue is in memory: what is in it when the app is killed is lost.
  */
@@ -49,6 +50,8 @@ export class OtlpHttpSender {
     private readonly headers: () => Record<string, string>,
     private readonly fetchImpl: FetchLike = (url, init) =>
       fetch(url, init as RequestInit),
+    /** The platform gzips a string body that says `Content-Encoding: gzip`; it is handed the text. */
+    private readonly nativeGzip = false,
   ) {}
 
   /** Queues `body`; the promise settles when it was sent or handed to the retry queue. */
@@ -133,12 +136,14 @@ export class OtlpHttpSender {
       };
       let payload: string | Uint8Array = body;
       if (body.length >= GZIP_MIN_CHARS) {
-        try {
-          payload = gzipSync(strToU8(body));
-          headers["Content-Encoding"] = "gzip";
-        } catch {
-          payload = body;
-        }
+        if (this.nativeGzip) headers["Content-Encoding"] = "gzip";
+        else
+          try {
+            payload = gzipSync(strToU8(body));
+            headers["Content-Encoding"] = "gzip";
+          } catch {
+            payload = body;
+          }
       }
       const response = await this.fetchImpl(this.url, {
         method: "POST",

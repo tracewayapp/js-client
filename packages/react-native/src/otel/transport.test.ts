@@ -30,6 +30,25 @@ describe("OtlpHttpSender", () => {
     expect(strFromU8(gunzipSync(calls[1]![1].body as Uint8Array))).toBe(large);
   });
 
+  it("where React Native compresses the body itself, it gets the text and the header", async () => {
+    const calls: Array<Parameters<FetchLike>> = [];
+    const sender = new OtlpHttpSender(
+      URL,
+      headers,
+      async (...args) => {
+        calls.push(args);
+        return { ok: true, status: 200 };
+      },
+      true,
+    );
+    const large = JSON.stringify({ resourceLogs: ["x".repeat(4000)] });
+    await sender.send(large);
+    await sender.send("{}");
+    expect(calls[0]![1].body).toBe(large);
+    expect(calls[0]![1].headers["Content-Encoding"]).toBe("gzip");
+    expect(calls[1]![1].headers["Content-Encoding"]).toBeUndefined();
+  });
+
   it("retries a request the server could not take after 5, 30 and 120 seconds, then drops it", async () => {
     const fetchImpl = vi.fn<FetchLike>(async () => ({ ok: false, status: 503 }));
     const sender = new OtlpHttpSender(URL, headers, fetchImpl);

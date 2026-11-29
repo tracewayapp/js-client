@@ -8,6 +8,12 @@ appId: com.tracewayapp.rndemo
 ---
 - launchApp:
     clearState: true
+# An emulator that is still starting says its launcher is not responding, over the app.
+- runFlow:
+    when:
+      visible: "Wait"
+    commands:
+      - tapOn: "Wait"
 - extendedWaitUntil:
     visible: "Browse the catalog"
     timeout: 60000
@@ -58,6 +64,7 @@ appId: com.tracewayapp.rndemo
 - takeScreenshot: screens/05-confirm
 - tapOn:
     id: "confirm-pay"
+    retryTapIfNoChange: true
 - extendedWaitUntil:
     visible: "Payment failed"
     timeout: 20000

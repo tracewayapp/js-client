@@ -15,6 +15,9 @@ export PATH="$HOME/.maestro/bin:$PATH"
 export MAESTRO_CLI_NO_ANALYTICS=1
 
 if [ "$PLATFORM" = android ]; then
+  # A slow emulator's launcher is reported as not responding while it starts; the dialog would cover the app.
+  adb shell settings put global hide_error_dialogs 1 || true
+  adb shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS > /dev/null 2>&1 || true
   adb install -r "$APP_BINARY"
   adb logcat -c || true
 else
@@ -24,11 +27,20 @@ fi
 # Maestro saves the flow's screenshots under the directory it runs in.
 mkdir -p "$OUT/screens"
 status=0
-(cd "$OUT" && maestro test --format junit --output "$OUT/maestro.xml" "$E2E/flow.yaml") || status=$?
+(cd "$OUT" && maestro test --format junit --output "$OUT/maestro.xml" \
+  --debug-output "$OUT/maestro-debug" --flatten-debug-output "$E2E/flow.yaml") || status=$?
 crash=0
 if [ "$status" -eq 0 ]; then
-  (cd "$OUT" && maestro test --format junit --output "$OUT/maestro-crash.xml" "$E2E/flow-crash.yaml") || crash=$?
+  (cd "$OUT" && maestro test --format junit --output "$OUT/maestro-crash.xml" \
+    --debug-output "$OUT/maestro-debug-crash" --flatten-debug-output "$E2E/flow-crash.yaml") || crash=$?
 fi
+
+# Maestro versions differ in where a flow's screenshots land: beside the flow, in the directory it ran in or
+# under its own output directory.
+find "$E2E" "$OUT" "$HOME/.maestro/tests" -name '[0-9][0-9]-*.png' -newer "$OUT/env.sh" 2>/dev/null |
+  while read -r shot; do
+    [ "$(dirname "$shot")" = "$OUT/screens" ] || cp "$shot" "$OUT/screens/" || true
+  done
 
 if [ "$PLATFORM" = android ]; then
   adb logcat -d -t 4000 > "$OUT/logcat.txt" 2>/dev/null || true

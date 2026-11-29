@@ -128,6 +128,15 @@ export function appState(): AppStateStatus {
   return AppState.currentState ?? "active";
 }
 
+/**
+ * Whether React Native compresses a request body itself. On Android its networking module gzips a string body
+ * that carries `Content-Encoding: gzip`, and takes that header off a binary body, so bytes compressed in
+ * JavaScript arrive without it and the server cannot read them. On iOS the body is sent as it is given.
+ */
+export function compressesRequestBodies(): boolean {
+  return Platform.OS === "android";
+}
+
 export function osName(): string {
   return String(Platform.OS);
 }

@@ -101,6 +101,7 @@ import {
 } from "./pipeline.js";
 import {
   appState,
+  compressesRequestBodies,
   nativeConstants,
   nativeModule,
   onAppState,
@@ -442,9 +443,11 @@ export class TracewayReactNativeClient {
     });
 
     const headers = () => ({ Authorization: `Bearer ${token}` });
-    this.logSender = new OtlpHttpSender(this.endpoints.logs, headers);
-    this.spanSender = new OtlpHttpSender(this.endpoints.traces, headers);
-    this.metricsSender = new OtlpHttpSender(this.endpoints.metrics, headers);
+    const sender = (url: string) =>
+      new OtlpHttpSender(url, headers, undefined, compressesRequestBodies());
+    this.logSender = sender(this.endpoints.logs);
+    this.spanSender = sender(this.endpoints.traces);
+    this.metricsSender = sender(this.endpoints.metrics);
     const exportDelay = options.exportDelayMs ?? 1000;
     this.logSink = new BatchLogRecordProcessor({
       exporter:
