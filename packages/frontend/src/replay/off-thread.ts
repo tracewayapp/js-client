@@ -145,6 +145,15 @@ function call(message: Record<string, unknown>, transfer: Transferable[]): Promi
   });
 }
 
+/** `data` gzipped by the browser's own `CompressionStream`; rejects where there is none. */
+export async function gzipStream(data: string | Uint8Array): Promise<Uint8Array> {
+  return new Uint8Array(
+    await new Response(
+      new Blob([data as BlobPart]).stream().pipeThrough(new CompressionStream("gzip")),
+    ).arrayBuffer(),
+  );
+}
+
 export const offThread: OffThread = {
   pictures: () =>
     typeof OffscreenCanvas === "function" && typeof createImageBitmap === "function" && current() !== null,

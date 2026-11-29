@@ -114,6 +114,7 @@ import { ReplayController } from "./replay/replay-controller.js";
 import type { SessionInfo } from "./session/session-manager.js";
 import { SessionManager } from "./session/session-manager.js";
 import { RecordingsTransport } from "./transport/recordings.js";
+import { BodyEncoder, OtlpFetchTransport } from "./transport/otlp-fetch.js";
 import { MetricsRecorder } from "./otel/metrics-recorder.js";
 import { findRoute } from "./otel/route-detect.js";
 import { TelemetryPersistence } from "./persistence/telemetry-persistence.js";
@@ -504,6 +505,7 @@ export class TracewayFrontendClient {
   private readonly metrics: MetricsRecorder;
   private restoreGlobals: (() => void) | null = null;
   private unloading = false;
+  private readonly encoder = new BodyEncoder();
   private emitDepth = 0;
   private started = false;
   private opamp: OpampHttpClient | null = null;
@@ -672,10 +674,13 @@ export class TracewayFrontendClient {
       exporter: new RoutingLogExporter(
         new PersistingLogExporter(
           options.logExporter ??
-            new OTLPLogExporter({
-              url: this.endpoints.logs,
-              headers: this.telemetryHeaders("logs"),
-            }),
+            this.sending(
+              new OTLPLogExporter({
+                url: this.endpoints.logs,
+                headers: this.telemetryHeaders("logs"),
+              }),
+              "logs",
+            ),
           () => this.persistence.exporterOutbox(),
           (eventName) => this.canExportLog(eventName),
         ),
@@ -692,10 +697,13 @@ export class TracewayFrontendClient {
     this.spanSink = new BatchSpanProcessor({
       exporter: new PersistingSpanExporter(
         options.spanExporter ??
-          new OTLPTraceExporter({
-            url: this.endpoints.traces,
-            headers: this.telemetryHeaders("traces"),
-          }),
+          this.sending(
+            new OTLPTraceExporter({
+              url: this.endpoints.traces,
+              headers: this.telemetryHeaders("traces"),
+            }),
+            "traces",
+          ),
         () => this.persistence.exporterOutbox(),
         () => this.control.canExport("network"),
       ),
@@ -711,10 +719,12 @@ export class TracewayFrontendClient {
       );
       this.tracewaySink = new BatchLogRecordProcessor({
         exporter: new PersistingLogExporter(
-          new OTLPLogExporter({
-            url: traceway.logs,
-            headers: { Authorization: `Bearer ${token}` },
-          }),
+          this.sending(
+            new OTLPLogExporter({
+              url: traceway.logs,
+              headers: { Authorization: `Bearer ${token}` },
+            }),
+          ),
           () => this.tracewayPersistence?.exporterOutbox() ?? null,
           (name) => this.isTracewayLog(name) && this.canExportLog(name),
         ),
@@ -1387,18 +1397,25 @@ export class TracewayFrontendClient {
   /** One attempt; the recorder decides what a failure means. Resolves with the status, 0 without an answer. */
   private sendMetrics(body: string, keepalive: boolean): Promise<number> {
     if (typeof fetch === "undefined") return Promise.resolve(400);
-    return fetch(this.endpoints.metrics, {
-      method: "POST",
-      headers: {
-        ...this.telemetryHeaders("metrics"),
-        "Content-Type": "application/json",
-      },
-      body,
-      keepalive,
-    }).then(
-      (response) => response.status,
-      () => 0,
-    );
+    const post = (sent: BodyInit, gzip: boolean) =>
+      fetch(this.endpoints.metrics, {
+        method: "POST",
+        headers: {
+          ...this.telemetryHeaders("metrics"),
+          "Content-Type": "application/json",
+          ...(gzip ? { "Content-Encoding": "gzip" } : {}),
+        },
+        body: sent,
+        keepalive,
+      }).then(
+        (response) => response.status,
+        () => 0,
+      );
+    // A closing page's upload starts in this task.
+    if (keepalive || !this.toTraceway("metrics")) return post(body, false);
+    return this.encoder
+      .encode(body)
+      .then((encoded) => post(encoded.body as BodyInit, encoded.gzip));
   }
 
   setMetricDimension(key: string, value: string | null): void {
@@ -1438,13 +1455,40 @@ export class TracewayFrontendClient {
     this.metrics.count(name, n, dims);
   }
 
+  /** Whether `kind` goes to Traceway, which takes gzip; another provider's endpoint may not allow the header. */
+  private toTraceway(kind: "logs" | "traces" | "metrics"): boolean {
+    const telemetry = this.options.telemetry;
+    return !(telemetry?.[kind] || telemetry?.url);
+  }
+
+  /**
+   * `exporter` sending through the SDK's own transport, which gzips: the transport the exporter comes with cannot.
+   * Without a `kind` it is the exporter of session metadata, which always goes to Traceway. The transport sits
+   * behind private fields: an exporter of another shape is left as it is, and sends uncompressed as it was made.
+   */
+  private sending<T>(exporter: T, kind?: "logs" | "traces"): T {
+    const delegate = (exporter as { _delegate?: { _transport?: unknown } })._delegate;
+    if (delegate?._transport)
+      delegate._transport = new OtlpFetchTransport(
+        kind ? this.endpoints[kind] : `${this.endpoints.base}/api/otel/v1/logs`,
+        {
+          ...(kind
+            ? this.telemetryHeaders(kind)
+            : { Authorization: `Bearer ${this.token}` }),
+          "Content-Type": "application/json",
+        },
+        !kind || this.toTraceway(kind) ? this.encoder : null,
+      );
+    return exporter;
+  }
+
   private telemetryHeaders(
     kind: "logs" | "traces" | "metrics",
   ): Record<string, string> {
     const telemetry = this.options.telemetry;
-    return telemetry?.[kind] || telemetry?.url
-      ? { ...telemetry.headers, ...telemetry[kind]?.headers }
-      : { Authorization: `Bearer ${this.token}` };
+    return this.toTraceway(kind)
+      ? { Authorization: `Bearer ${this.token}` }
+      : { ...telemetry!.headers, ...telemetry![kind]?.headers };
   }
 
   private isTracewayLog(name: string | undefined): boolean {
@@ -1482,6 +1526,10 @@ export class TracewayFrontendClient {
     );
     if (!body) return "drop";
     try {
+      const encoded =
+        tracewayOnly || this.toTraceway(kind)
+          ? await this.encoder.encode(body)
+          : { body, gzip: false };
       const response = await fetch(
         tracewayOnly
           ? `${this.endpoints.base}/api/otel/v1/logs`
@@ -1497,8 +1545,9 @@ export class TracewayFrontendClient {
               ? { Authorization: `Bearer ${this.token}` }
               : this.telemetryHeaders(kind)),
             "Content-Type": "application/json",
+            ...(encoded.gzip ? { "Content-Encoding": "gzip" } : {}),
           },
-          body,
+          body: encoded.body as BodyInit,
         },
       );
       if (response.ok) return "sent";
@@ -2213,7 +2262,7 @@ export class TracewayFrontendClient {
     this.collectionBudget.admit(session.id, 0, 0);
     this.healthDelayMs = HEALTH_DELAY_MS;
     this.healthReported = false;
-    this.unloading = false;
+    this.unloading = this.encoder.hidden = false;
     this.triggers.resetSession();
     try {
       const saved = JSON.parse(
@@ -2239,6 +2288,7 @@ export class TracewayFrontendClient {
     unloading: boolean,
   ): void {
     this.unloading = unloading;
+    if (unloading) this.encoder.pageHidden();
     // Before the session id changes: a batch carries one session's sample rate.
     this.metrics.flush(unloading);
     // The closing event leaves before the replay: an unloading page may send 64 KiB in all, and the request
@@ -2253,12 +2303,13 @@ export class TracewayFrontendClient {
   }
 
   private onHidden(): void {
+    this.encoder.pageHidden();
     this.replay.onHidden();
     void this.flushQueued().catch(() => undefined);
   }
 
   private onVisible(): void {
-    this.unloading = false;
+    this.unloading = this.encoder.hidden = false;
     this.replay.onVisible();
     if (
       this.opamp &&

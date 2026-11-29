@@ -1,5 +1,5 @@
 import { gzipSync, strToU8 } from "fflate";
-import { offThread } from "../replay/off-thread.js";
+import { gzipStream, offThread } from "../replay/off-thread.js";
 
 export interface RecordingSegment {
   /** The `traceway.exception.id` of the exception this segment is a clip of. */
@@ -222,10 +222,7 @@ export class RecordingsTransport {
       // Done here instead.
     }
     try {
-      if (typeof CompressionStream === "function")
-        return new Uint8Array(
-          await new Response(new Blob([text]).stream().pipeThrough(new CompressionStream("gzip"))).arrayBuffer(),
-        );
+      return await gzipStream(text);
     } catch {
       // Then in JavaScript.
     }
