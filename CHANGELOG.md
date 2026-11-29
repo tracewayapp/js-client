@@ -265,6 +265,9 @@ Fixes:
   (its segment leaves at once), and in either mode after the session ended for inactivity, the events recorded
   since have no snapshot: the issue showed "This replay cannot be played", while the exception said a replay was
   uploaded. Nothing is uploaded then, and the exception carries `traceway.replay.status: "buffer_unavailable"`.
+- A hidden tab that the browser discards (no `pagehide`) continues its session when it is loaded again. The
+  segment a streaming replay uploads when the tab is hidden, and a segment that fills up there, stored the session
+  as open again, so the reload started a second session for the same visit.
 
 ### React Native (`@tracewayapp/react-native`): OpenTelemetry from JavaScript, session replay from the native SDKs
 
