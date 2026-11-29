@@ -152,6 +152,21 @@ describe("remote config over OpAMP", () => {
     await client.refreshConfig();
     expect(await exported("traceway.capture.started")).toHaveLength(1);
   });
+  it("describes itself within the 64 KiB the server takes, however many attributes the app sets", async () => {
+    start();
+    await vi.waitFor(() => expect(opampBodies.length).toBeGreaterThan(0));
+    // The most a description would take of them: 64 attributes of 1,024 characters.
+    for (let i = 0; i < 80; i++) client.setAttribute(`feature.flag.${i}`, String(i).repeat(1024).slice(0, 1024));
+    client.setAttribute("user.id", "u_42");
+    opampBodies = [];
+    await client.refreshConfig();
+    expect(opampBodies).toHaveLength(1);
+    // A poll over the limit is answered 413 and never applies any settings.
+    expect(opampBodies[0]!.length).toBeLessThanOrEqual(64 * 1024);
+    // The first attributes set are the ones described.
+    expect(opampBodies[0]).toContain("feature.flag.0");
+  });
+
   it("counts the page's own load as one navigation for triggers", async () => {
     const navigation = {
       match: { event: { type: "navigation", value: location.pathname } },

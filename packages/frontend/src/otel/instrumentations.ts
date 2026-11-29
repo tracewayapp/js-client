@@ -49,13 +49,27 @@ export const ClickInstrumentation = override(
     },
 );
 
-/** Soft navigations, contained: they are recorded inside the app's own `history.pushState` call, after it ran. */
+/**
+ * Soft navigations, contained: they are recorded inside the app's own `history.pushState` call, after it ran. Created
+ * with `enabled: false`, as the navigation timing instrumentation is: an instrumentation that enables itself in its
+ * constructor reports the page's load there and then, to a logger that is not the SDK's yet, when `init()` runs after
+ * the page has loaded.
+ */
 export const SafeNavigationInstrumentation = override(
-  NavigationInstrumentation,
-  "_onSoftNavigation",
-  (base) =>
+  override(NavigationInstrumentation, "_onSoftNavigation", (base) =>
     function (...args) {
       guarded("navigation", () => base.apply(this, args));
+    },
+  ),
+  // The base waits for DOMContentLoaded unless the page has loaded completely: started after that event and
+  // before `load`, it would wait for an event that has passed, and the landing page would have no navigation.
+  "_waitForPageLoad",
+  (base) =>
+    function (this: { _hasProcessedInitialLoad: boolean; _onHardNavigation(): void }) {
+      if (document.readyState === "loading" || this._hasProcessedInitialLoad)
+        return base.call(this);
+      this._hasProcessedInitialLoad = true;
+      this._onHardNavigation();
     },
 );
 

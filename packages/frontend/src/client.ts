@@ -137,6 +137,8 @@ const FLUSH_QUEUE_SIZE = 16_384;
 const MAX_BODY_CHARS = 16_384;
 /** Characters of one attribute value: an exception's message or stack, action data, an address. */
 const MAX_ATTRIBUTE_CHARS = 65_536;
+/** UTF-8 bytes of the app's attributes in one remote config poll. */
+const MAX_DESCRIBED_BYTES = 56 * 1024;
 /** Marker events an `emit` action may set off through other triggers, one inside the other. */
 const MAX_EMIT_DEPTH = 4;
 
@@ -887,7 +889,13 @@ export class TracewayFrontendClient {
         applyCustomAttributes: (error) => ((this.thrown = error), {}),
       }),
     ];
-    if (this.options.captureNetwork !== false) {
+    // The fetch and XHR instrumentations call `Object.hasOwn` for every request. Where it is missing (before Chrome
+    // 93, Firefox 92 and Safari 15.4) they would record nothing, and a `fetch(request, init)` whose body they had
+    // already taken would fail in the app: there the SDK leaves requests alone.
+    if (
+      this.options.captureNetwork !== false &&
+      typeof Object.hasOwn === "function"
+    ) {
       const corsUrls = this.options.propagateTraceHeaderCorsUrls;
       const networkConfig = {
         ignoreUrls: [ownUrls],
@@ -911,18 +919,19 @@ export class TracewayFrontendClient {
         new ConsoleInstrumentation({ messageSerializer: consoleText }),
       );
     if (this.options.captureNavigation !== false)
-      instrumentations.push(new SafeNavigationInstrumentation());
+      instrumentations.push(new SafeNavigationInstrumentation({ enabled: false }));
     if (this.options.captureUserActions !== false)
       instrumentations.push(new ClickInstrumentation());
-    // web-vitals 6 calls Array.prototype.at, which browsers before Chrome 92 and Safari 15.4 lack: there every
-    // reported metric would throw a TypeError and arrive as an issue.
+    // web-vitals 6 calls Array.prototype.at and findLast, which browsers before Chrome 97, Firefox 104 and Safari
+    // 15.4 lack: there a reported metric would throw a TypeError and arrive as an issue.
     if (
       this.options.captureWebVitals !== false &&
-      typeof Array.prototype.at === "function"
+      typeof Array.prototype.at === "function" &&
+      typeof (Array.prototype as { findLast?: unknown }).findLast === "function"
     )
       instrumentations.push(new WebVitalsInstrumentation());
     if (this.options.captureResourceTiming !== false)
-      instrumentations.push(new NavigationTimingInstrumentation());
+      instrumentations.push(new NavigationTimingInstrumentation({ enabled: false }));
     if (this.options.captureLongTasks !== false) {
       const longTasks = new LongTaskInstrumentation();
       longTasks.sink = this.metrics;
@@ -1643,6 +1652,9 @@ export class TracewayFrontendClient {
       else if (Array.isArray(value)) nonIdentifying[key] = value.map(String);
     }
     let count = 0;
+    // The server takes 64 KiB a poll and answers a larger one 413, every time: the app's attributes get 56 KiB of
+    // it, the first ones set.
+    let bytes = 0;
     for (const [key, value] of Object.entries(this.globalAttributes)) {
       if (count++ >= 64) break;
       // Set by the app without a type check, a value may be anything (`currentUser?.id` is undefined).
@@ -1651,8 +1663,11 @@ export class TracewayFrontendClient {
         (typeof value === "string"
           ? value.length <= 1024
           : ["number", "boolean"].includes(typeof value))
-      )
+      ) {
+        bytes += new TextEncoder().encode(key + value).byteLength;
+        if (bytes > MAX_DESCRIBED_BYTES) break;
         nonIdentifying[key] = value;
+      }
     }
     const sessionId = this.sessions.currentId();
     if (sessionId) nonIdentifying[ATTR_SESSION_ID] = sessionId;

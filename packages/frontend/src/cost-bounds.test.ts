@@ -229,3 +229,19 @@ describe("what one exception or message may weigh", () => {
     expect(String(message!.body).length).toBeLessThanOrEqual(BODY);
   });
 });
+
+describe("init() after the page has loaded", () => {
+  it.each(["interactive", "complete"])("records the landing page's navigation (readyState %s)", async (state) => {
+    Object.defineProperty(document, "readyState", { configurable: true, get: () => state });
+    try {
+      start({ collection: { signals: { navigation: { mode: "stream" } } } });
+    } finally {
+      delete (document as unknown as Record<string, unknown>).readyState;
+    }
+    const landings = (await exported("browser.navigation")).filter(
+      (r) => r.attributes["browser.navigation.same_document"] === false,
+    );
+    expect(landings).toHaveLength(1);
+    expect(landings[0]!.attributes["url.full"]).toBe(location.href);
+  });
+});
