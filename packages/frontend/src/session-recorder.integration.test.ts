@@ -197,6 +197,29 @@ describe("SessionRecorder with the real recorder", () => {
   });
 });
 
+describe("started while the document is still loading (js-r3)", () => {
+  it("takes no snapshot of its own before rrweb records, and starts with rrweb's first one at load", async () => {
+    // rrweb waits for the window's load event when the document is still being parsed.
+    const state = vi.spyOn(document, "readyState", "get").mockReturnValue("loading");
+    try {
+      recorder = new SessionRecorder();
+      await recorder.start({});
+    } finally {
+      state.mockRestore();
+    }
+    expect(recorder.isRecording()).toBe(true);
+    expect(recorder.getClipEvents()).toEqual([]);
+    expect(() => recorder!.startFresh()).not.toThrow();
+    expect(() => recorder!.flush()).not.toThrow();
+    window.dispatchEvent(new Event("load"));
+    expect(recorder.getClipEvents().map((event) => event.type)).toEqual([
+      EventType.Load, EventType.Meta, EventType.FullSnapshot,
+    ]);
+    expect(() => recorder!.startFresh()).not.toThrow();
+    expect(recorder.getClipEvents().map((event) => event.type)).toEqual([EventType.Meta, EventType.FullSnapshot]);
+  });
+});
+
 describe("maskAllInputs with the real recorder", () => {
   const page = `<form>
       <input id="name" value="Alice Smith">

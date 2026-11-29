@@ -249,6 +249,12 @@ Fixes:
   client stopped rrweb only after its last flush, which switched off the recorder the new client had started in the
   meantime: no segment rotated and no clip could be taken until the page was reloaded. rrweb is now stopped before
   `shutdown()` first waits.
+- A script in `<head>` (the CDN build, or any script that runs while the document is still loading): rrweb starts
+  recording at the window's `load` event and throws when asked for a snapshot before it. Remote settings that
+  switched the replay to streaming before `load` were then never applied, and the page was not streamed until a
+  reload; an exception before `load` kept `traceway.replay.status: "requested"` and its trigger's event was not
+  recorded; a dashboard capture with replay pending at start became an unhandled promise rejection, which the SDK
+  reported as an error of the page. The SDK now leaves the first snapshot to rrweb in that window.
 
 ### React Native (`@tracewayapp/react-native`): OpenTelemetry from JavaScript, session replay from the native SDKs
 

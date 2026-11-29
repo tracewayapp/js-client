@@ -13,11 +13,14 @@ vi.mock("@rrweb/record", () => {
 });
 
 import { TracewayFrontendClient } from "./client.js";
+import { record } from "@rrweb/record";
 
 let serverDocument: Record<string, unknown>;
 let opampBodies: string[];
 let client: TracewayFrontendClient;
 let logExporter: InMemoryLogRecordExporter;
+/** When set, the server answers a poll only once this settles. */
+let serverWaits: Promise<void> | null = null;
 
 function hashOf(doc: Record<string, unknown>): Uint8Array {
   const text = JSON.stringify(doc);
@@ -31,6 +34,7 @@ beforeEach(() => {
   opampBodies = [];
   vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
     if (String(url).endsWith("/api/otel/v1/opamp")) {
+      await serverWaits;
       opampBodies.push(
         new TextDecoder("latin1").decode(init!.body as Uint8Array),
       );
@@ -62,14 +66,14 @@ afterEach(async () => {
   localStorage.clear();
 });
 
-function start(): TracewayFrontendClient {
+function start(sessionRecording = false): TracewayFrontendClient {
   logExporter = new InMemoryLogRecordExporter();
   client = new TracewayFrontendClient({
     token: "tok",
     baseUrl: "https://traceway.test",
     logExporter,
     spanExporter: new InMemorySpanExporter(),
-    sessionRecording: false,
+    sessionRecording,
     captureWebVitals: false,
     captureResourceTiming: false,
   });
@@ -111,6 +115,42 @@ describe("remote config over OpAMP", () => {
     client.setAttribute("user.id", "u-9481");
     await client.refreshConfig();
     expect(opampBodies.at(-1)).toContain("u-9481");
+  });
+
+  it("starts a capture with replay that is pending while rrweb still waits for the page's load (js-r3)", async () => {
+    vi.mocked(record.takeFullSnapshot).mockImplementation(() => {
+      throw new Error("please take full snapshot after start recording");
+    });
+    const rejections: unknown[] = [];
+    const onRejection = (reason: unknown) => rejections.push(reason);
+    process.on("unhandledRejection", onRejection);
+    try {
+      serverDocument = {
+        schemaVersion: 1,
+        captures: [{
+          id: "cap-early",
+          until: new Date(Date.now() + 3_600_000).toISOString(),
+          lookbackSeconds: 600,
+          signals: ["*"],
+          replay: true,
+        }],
+      };
+      let answer!: () => void;
+      serverWaits = new Promise<void>((resolve) => { answer = resolve; });
+      start(true);
+      await vi.waitFor(() => expect(record).toHaveBeenCalled());
+      answer();
+      await vi.waitFor(() => expect(client.control.settings().captures).toHaveLength(1));
+      // The first poll has answered; what it started has run.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(rejections).toEqual([]);
+      expect((await exported("traceway.capture.started")).map((r) => r.attributes["traceway.capture.id"])).toEqual(["cap-early"]);
+    } finally {
+      serverWaits = null;
+      process.off("unhandledRejection", onRejection);
+      vi.mocked(record.takeFullSnapshot).mockReset();
+      vi.mocked(record).mockClear();
+    }
   });
 
   it("runs a capture: uploads the lookback once, then streams until it ends", async () => {

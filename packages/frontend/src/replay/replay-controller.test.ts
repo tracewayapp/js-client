@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 let emit: ((e: unknown) => void) | null = null;
+/** rrweb called while the document is still loading: it starts recording at the window's `load` event. */
+let waitingForLoad = false;
 vi.mock("@rrweb/record", () => {
   const record = Object.assign(
     vi.fn((opts: { emit: (e: unknown) => void }) => {
@@ -12,6 +14,7 @@ vi.mock("@rrweb/record", () => {
     {
       // As rrweb does: a Meta and a FullSnapshot, stamped when they are emitted.
       takeFullSnapshot: vi.fn(() => {
+        if (waitingForLoad) throw new Error("please take full snapshot after start recording");
         emit?.({ type: 4, timestamp: Date.now(), data: {} });
         emit?.({ type: 2, timestamp: Date.now(), data: {} });
       }),
@@ -61,9 +64,17 @@ async function started(replay: ReplayController, mode: "buffer" | "stream") {
   await vi.waitFor(() => expect(emit).not.toBeNull());
 }
 
+/** The window's `load` event as rrweb handles it: a Load event, then its first snapshot, and it is recording. */
+function pageLoads() {
+  emit!({ type: 1, timestamp: Date.now(), data: {} });
+  waitingForLoad = false;
+  record.takeFullSnapshot();
+}
+
 afterEach(() => {
   sessionStorage.clear();
   emit = null;
+  waitingForLoad = false;
 });
 
 describe("ReplayController", () => {
@@ -236,6 +247,37 @@ describe("ReplayController", () => {
     emit!({ type: 3, timestamp: Date.now() + SEGMENT_MS + 1 });
     replay.flush(60_000);
     expect(sent[1]!.map((segment) => segment.segmentIndex)).toEqual([2, 3]);
+    replay.stop();
+    session.stop();
+  });
+
+  it("switched to stream while rrweb still waits for the page's load: streams once the page has loaded (js-r3)", async () => {
+    // A script in <head>: the remote settings arrive before the window's load event.
+    waitingForLoad = true;
+    const { sent, session, replay } = setup();
+    await started(replay, "buffer");
+    expect(() => replay.apply("stream", options)).not.toThrow();
+    expect(replay.currentMode()).toBe("stream");
+    pageLoads();
+    emit!({ type: 3, timestamp: Date.now() + SEGMENT_MS + 1, data: { source: 2 } });
+    expect(sent).toHaveLength(1);
+    expect(sent[0]![0]).toMatchObject({ sessionId: session.currentId(), segmentIndex: 0 });
+    expect(sent[0]![0]!.events.map((event: any) => event.type)).toEqual([1, 4, 2, 3]);
+    replay.stop();
+    session.stop();
+  });
+
+  it("a flush while rrweb still waits for the page's load throws nothing and uploads nothing (js-r3)", async () => {
+    waitingForLoad = true;
+    const { sent, session, replay } = setup();
+    await started(replay, "buffer");
+    expect(() => replay.flush(30_000, "exception-before-load")).not.toThrow();
+    expect(replay.lastFlushSegments).toBe(0);
+    expect(sent).toHaveLength(0);
+    // The session starting again and the tab becoming visible take a snapshot too.
+    expect(() => replay.onSessionStart()).not.toThrow();
+    replay.apply("stream", options);
+    expect(() => replay.onVisible()).not.toThrow();
     replay.stop();
     session.stop();
   });
