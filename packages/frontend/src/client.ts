@@ -69,7 +69,11 @@ import {
 import { ErrorLimiter, type ErrorLimits } from "./error-limiter.js";
 import { debugLog, guarded } from "./guarded.js";
 import { debugIdsForStackTrace } from "./debug-ids.js";
-import { collectDefaultAttributes, viewport } from "./default-attributes.js";
+import {
+  collectDefaultAttributes,
+  forgetViewport,
+  viewport,
+} from "./default-attributes.js";
 import { routeTemplate, ScreenState } from "./screen-state.js";
 import { browserResourceAttributes } from "./otel/browser-resource.js";
 import {
@@ -127,6 +131,37 @@ const HEALTH_DELAY_MS = 1_000;
 const MAX_HEALTH_DELAY_MS = 300_000;
 /** A flush hands the whole buffer to the batch processor at once; its default queue of 2048 drops the rest. */
 const FLUSH_QUEUE_SIZE = 16_384;
+
+/** Characters of a message or log line (`captureMessage`, `log`), as of a console line. */
+const MAX_BODY_CHARS = 16_384;
+/** Characters of one attribute value: an exception's message or stack, action data, an address. */
+const MAX_ATTRIBUTE_CHARS = 65_536;
+/** Marker events an `emit` action may set off through other triggers, one inside the other. */
+const MAX_EMIT_DEPTH = 4;
+
+function cut(text: string): string {
+  return typeof text === "string" && text.length > MAX_BODY_CHARS
+    ? text.slice(0, MAX_BODY_CHARS)
+    : text;
+}
+
+/**
+ * `sessionRecordingSegmentDuration` as it is used: 5 seconds to 5 minutes, and 30 seconds for what is not a number.
+ * Every segment starts with a snapshot of the whole page: `30`, seconds taken for milliseconds, took one with
+ * nearly every change, and `NaN` never ended the first segment.
+ */
+function segmentDuration(value: unknown): number {
+  if (value === undefined) return 30_000;
+  const used =
+    typeof value === "number" && Number.isFinite(value)
+      ? Math.min(Math.max(value, 5_000), 300_000)
+      : 30_000;
+  if (used !== value)
+    setupWarning(
+      `sessionRecordingSegmentDuration is in milliseconds, 5000 to 300000; using ${used}`,
+    );
+  return used;
+}
 
 export const DEFAULT_IGNORE_PATTERNS: Array<string | RegExp> = [
   "Failed to fetch",
@@ -469,6 +504,7 @@ export class TracewayFrontendClient {
   private readonly metrics: MetricsRecorder;
   private restoreGlobals: (() => void) | null = null;
   private unloading = false;
+  private emitDepth = 0;
   private started = false;
   private opamp: OpampHttpClient | null = null;
   private resourceAttributes: Record<string, unknown> = {};
@@ -617,10 +653,13 @@ export class TracewayFrontendClient {
     this.replay = new ReplayController(
       this.sessions,
       this.recordings,
-      options.sessionRecordingSegmentDuration,
+      segmentDuration(options.sessionRecordingSegmentDuration),
     );
 
-    const exportDelay = options.exportDelayMs ?? 1000;
+    // At least 100 ms: `0` sent every record as a request of its own.
+    const exportDelay = Number.isFinite(options.exportDelayMs)
+      ? Math.max(options.exportDelayMs!, 100)
+      : 1000;
     this.persistence = new TelemetryPersistence(
       options.telemetry
         ? JSON.stringify([token, this.endpoints.logs, this.endpoints.traces])
@@ -797,6 +836,7 @@ export class TracewayFrontendClient {
 
     this.loggerProvider = new LoggerProvider({
       resource,
+      logRecordLimits: { attributeValueLengthLimit: MAX_ATTRIBUTE_CHARS },
       processors: [new ControlLogProcessor(() => this.router, this.logSink)],
     });
     this.tracerProvider = new TracerProvider({
@@ -813,6 +853,8 @@ export class TracewayFrontendClient {
     this.logger = this.loggerProvider.getLogger(SCOPE_NAME, SDK_VERSION);
     this.restoreGlobals = standInForGlobals();
 
+    forgetViewport();
+    window.addEventListener("resize", forgetViewport);
     this.sessions.start();
     this.persistence.start(this.sessions.currentId());
     this.tracewayPersistence?.start(null);
@@ -1004,16 +1046,8 @@ export class TracewayFrontendClient {
     let err: Error;
     if (error instanceof Error) err = error;
     else {
-      let message: string;
-      try {
-        message =
-          typeof error === "string"
-            ? error
-            : (JSON.stringify(error) ?? String(error));
-      } catch {
-        message = "Non-Error exception (unserializable thrown value)";
-      }
-      err = new Error(message);
+      // Written without running the value's code (`toJSON`, getters), and bounded.
+      err = new Error(cut(typeof error === "string" ? error : safeJson(error)));
     }
     this.thrown = error;
     this.logger?.emit({
@@ -1034,7 +1068,7 @@ export class TracewayFrontendClient {
       eventName: EVENT_MESSAGE,
       severityNumber: SeverityNumber.INFO,
       severityText: "INFO",
-      body: message,
+      body: cut(message),
       attributes: { ...attributes },
     });
   }
@@ -1049,7 +1083,7 @@ export class TracewayFrontendClient {
     this.logger?.emit({
       severityNumber: severityNumberOf(severity),
       severityText: severity.toUpperCase(),
-      body: message,
+      body: cut(message),
       attributes: {
         ...this.globalAttributes,
         ...attributes,
@@ -1089,8 +1123,10 @@ export class TracewayFrontendClient {
     });
   }
 
+  // An attribute set to the value it has changes nothing: no session update, no remote config poll. An app may
+  // set its attributes on every render.
   setAttribute(key: string, value: string): void {
-    if (!key) return;
+    if (!key || this.globalAttributes[key] === value) return;
     this.globalAttributes[key] = value;
     this.refreshSession();
   }
@@ -1098,7 +1134,7 @@ export class TracewayFrontendClient {
   setAttributes(attrs: Record<string, string>): void {
     let changed = false;
     for (const [key, value] of Object.entries(attrs ?? {})) {
-      if (!key) continue;
+      if (!key || this.globalAttributes[key] === value) continue;
       this.globalAttributes[key] = value;
       changed = true;
     }
@@ -1210,6 +1246,7 @@ export class TracewayFrontendClient {
       () => this.sessions.close(),
       () => this.deregisterInstrumentations?.(),
       () => this.restoreGlobals?.(),
+      () => window.removeEventListener("resize", forgetViewport),
     ]);
     this.stopSequenceActions = this.opamp = null;
     this.deregisterInstrumentations = this.restoreGlobals = null;
@@ -1991,11 +2028,18 @@ export class TracewayFrontendClient {
         this.streamFor([], true, now + action.durationSeconds * 1000);
         return;
       case "emit":
-        this.logger?.emit({
-          eventName: action.eventName,
-          severityNumber: SeverityNumber.INFO,
-          attributes: { ...action.attributes },
-        });
+        // The marker event may fire a trigger itself, even the one that emitted it: a few rounds, not without end.
+        if (this.emitDepth >= MAX_EMIT_DEPTH) return;
+        this.emitDepth++;
+        try {
+          this.logger?.emit({
+            eventName: action.eventName,
+            severityNumber: SeverityNumber.INFO,
+            attributes: { ...action.attributes },
+          });
+        } finally {
+          this.emitDepth--;
+        }
         return;
       case "capture":
         this.startLocalCapture(action, exceptionId, triggerId ?? "local");

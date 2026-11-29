@@ -79,6 +79,9 @@ export interface PictureLimits {
   quality: number;
 }
 
+/** How long the Worker has to answer one call. */
+const REPLY_TIMEOUT_MS = 10_000;
+
 let worker: Worker | null | undefined;
 let workerUrl: string | null = null;
 let nextId = 0;
@@ -126,12 +129,18 @@ function call(message: Record<string, unknown>, transfer: Transferable[]): Promi
   if (!target) return Promise.resolve({ failed: true });
   return new Promise((resolve) => {
     const id = ++nextId;
-    pending.set(id, resolve);
+    // A Worker that died without an error event never answers: the main thread takes the work back.
+    const timer = setTimeout(stop, REPLY_TIMEOUT_MS);
+    const done = (reply: Reply): void => {
+      clearTimeout(timer);
+      resolve(reply);
+    };
+    pending.set(id, done);
     try {
       target.postMessage({ ...message, id }, transfer);
     } catch {
       pending.delete(id);
-      resolve({ failed: true });
+      done({ failed: true });
     }
   });
 }

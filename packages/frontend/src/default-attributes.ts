@@ -7,15 +7,28 @@
  *
  * Returns an empty object on the server (no `window`).
  */
-/** The window's size in CSS pixels, `<width>x<height>`, as the mobile SDKs report theirs. */
+let size: string | undefined;
+
+/** The window was resized: the next record reads its size again. */
+export function forgetViewport(): void {
+  size = undefined;
+}
+
+/**
+ * The window's size in CSS pixels, `<width>x<height>`, as the mobile SDKs report theirs. Read once and kept until
+ * `forgetViewport`: on a phone, and in a frame, `innerWidth` makes the browser lay the page out first, and this is
+ * asked for with every console line, click and error.
+ */
 export function viewport(): string | undefined {
+  if (size !== undefined) return size;
   try {
     const w = window.innerWidth;
     const h = window.innerHeight;
-    if (Number.isFinite(w) && Number.isFinite(h)) return `${w}x${h}`;
+    if (Number.isFinite(w) && Number.isFinite(h)) size = `${w}x${h}`;
   } catch {
     // ignore
   }
+  return size;
 }
 
 export function collectDefaultAttributes(): Record<string, string> {

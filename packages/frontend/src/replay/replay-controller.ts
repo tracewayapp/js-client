@@ -264,9 +264,30 @@ export class ReplayController {
   }
 }
 
+/**
+ * About how many bytes the segment is as JSON, for the buffer's limit: the lengths of its strings and keys are
+ * added up. Writing the JSON to measure it took the main thread ten times as long, with every completed segment.
+ */
 function estimateSegmentBytes(segment: RecordingSegment): number {
   try {
-    return new TextEncoder().encode(JSON.stringify(segment)).byteLength;
+    let bytes = 0;
+    const stack: unknown[] = [segment];
+    while (stack.length > 0) {
+      const value = stack.pop();
+      if (typeof value === "string") bytes += value.length + 2;
+      else if (typeof value !== "object" || value === null) bytes += 6;
+      else if (Array.isArray(value)) {
+        bytes += 2;
+        for (let i = 0; i < value.length; i++) stack.push(value[i]);
+      } else {
+        bytes += 2;
+        for (const key in value) {
+          bytes += key.length + 4;
+          stack.push((value as Record<string, unknown>)[key]);
+        }
+      }
+    }
+    return bytes;
   } catch {
     return 64 * 1024;
   }

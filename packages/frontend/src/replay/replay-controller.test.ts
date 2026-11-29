@@ -95,6 +95,38 @@ describe("ReplayController", () => {
     }
   });
 
+  it("buffering, sizes a completed segment without serializing it", async () => {
+    // JSON.stringify of a segment (a full snapshot of the page) is the main thread's time, every 30 seconds.
+    const { replay, session } = setup();
+    await started(replay, "buffer");
+    const serialized: unknown[] = [];
+    const stringify = JSON.stringify;
+    const spy = vi.spyOn(JSON, "stringify").mockImplementation((value: unknown, ...rest: unknown[]) => {
+      serialized.push(value);
+      return (stringify as (...args: unknown[]) => string)(value, ...rest);
+    });
+    try {
+      const t0 = Date.now();
+      const page = { type: 2, timestamp: t0, data: { node: { type: 0, childNodes: Array.from({ length: 500 }, (_, id) => ({ type: 3, id, textContent: "text of node " + id })) } } };
+      emit!({ type: 4, timestamp: t0, data: { href: "https://app.test/", width: 390, height: 844 } });
+      emit!(page);
+      emit!({ type: 3, timestamp: t0 + SEGMENT_MS + 1, data: { source: 2 } });
+      const withEvents = serialized.filter((value) => JSON.stringify === spy && typeof value === "object" && value !== null && "events" in value);
+      expect(withEvents).toHaveLength(0);
+      expect(serialized).not.toContain(page);
+
+      // The size it counts is close to the real one: the buffer's byte limit still holds.
+      const { bytes, segment } = (replay as unknown as { buffered: Array<{ bytes: number; segment: unknown }> }).buffered[0]!;
+      const real = stringify(segment).length;
+      expect(bytes).toBeGreaterThan(real * 0.8);
+      expect(bytes).toBeLessThan(real * 1.5);
+    } finally {
+      spy.mockRestore();
+      replay.stop();
+      session.stop();
+    }
+  });
+
   it("streams each completed segment under the session", async () => {
     const { sent, session, replay } = setup();
     await started(replay, "stream");
