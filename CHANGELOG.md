@@ -333,6 +333,10 @@ Fixes:
   without replay until it restarts: the old client stopped the native recorder after its last flush, by which time
   it was the one the new client had started. The recorder is now stopped before `shutdown()` first waits; the
   native SDK sends what it holds, or keeps it for the next start.
+- A metrics payload that is sent again (after a failed upload) states the time of that attempt in
+  `traceway.sent_at` and carries `traceway.retry`, as the browser's does. It went up unchanged: the server took
+  the wait as an error of the device's clock and misdated the samples by it, and counted a payload twice when the
+  first upload had arrived and only its answer was lost.
 - `@tracewayapp/opamp`: the wire codec no longer needs `TextEncoder`/`TextDecoder` (Hermes got `TextDecoder` late);
   `utf8Encode` and `utf8Decode` are exported.
 

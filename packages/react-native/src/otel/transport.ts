@@ -4,7 +4,7 @@ import type {
   ReadableLogRecord,
 } from "@opentelemetry/sdk-logs";
 import type { ReadableSpan, SpanExporter } from "@opentelemetry/sdk-trace";
-import { debugLog } from "@tracewayapp/core";
+import { debugLog, guarded } from "@tracewayapp/core";
 import { gzipSync, strToU8 } from "fflate";
 import { logsToJson, spansToJson } from "../pipeline.js";
 
@@ -31,6 +31,9 @@ export type FetchLike = (
 interface Pending {
   body: string;
   attempts: number;
+  /** The body of an attempt after the first, for a payload that states when it is sent. */
+  again?: () => string;
+  tried?: boolean;
 }
 
 /**
@@ -62,10 +65,13 @@ export class OtlpHttpSender {
     private readonly nativeGzip = false,
   ) {}
 
-  /** Queues `body`; the promise settles when it was sent or handed to the retry queue. */
-  send(body: string): Promise<boolean> {
+  /**
+   * Queues `body`; the promise settles when it was sent or handed to the retry queue. With `again`, an attempt
+   * after the first posts what it returns instead.
+   */
+  send(body: string, again?: () => string): Promise<boolean> {
     if (this.stopped || !body) return Promise.resolve(false);
-    this.queue.push({ body, attempts: 0 });
+    this.queue.push({ body, attempts: 0, again });
     this.queuedChars += body.length;
     while (
       this.queue.length > MAX_QUEUED_REQUESTS ||
@@ -118,7 +124,10 @@ export class OtlpHttpSender {
       const next = this.queue[0]!;
       const early = this.early;
       this.early = false;
-      const outcome = await this.post(next.body);
+      const outcome = await this.post(
+        (next.tried && next.again && guarded("transport", next.again)) || next.body,
+      );
+      next.tried = true;
       if (this.stopped) return;
       if (outcome === "retry") {
         const delay = early

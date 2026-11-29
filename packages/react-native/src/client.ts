@@ -472,7 +472,7 @@ export class TracewayReactNativeClient {
       control: this.control,
       sessionId: () => this.sessions.currentId(),
       resource: () => this.resourceAttributes,
-      send: (body) => this.metricsSender.send(body),
+      send: (body, again) => this.metricsSender.send(body, again),
       scope: { name: SCOPE_NAME, version: SDK_VERSION },
       dimensions: options.metricDimensions,
       // Users are counted once a day, which only a store that outlives the run can know.
