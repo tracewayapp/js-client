@@ -343,6 +343,10 @@ Fixes:
   `traceway.sent_at` and carries `traceway.retry`, as the browser's does. It went up unchanged: the server took
   the wait as an error of the device's clock and misdated the samples by it, and counted a payload twice when the
   first upload had arrived and only its answer was lost.
+- The limits of the browser SDK apply: one attribute value (an exception's message or stack) keeps at most 65,536
+  characters, the text of `captureMessage()` and `log()` 16,384, and `captureException` of a value that is not an
+  Error writes it as bounded JSON without running its `toJSON` or getters. A 2 MB response passed as the error was
+  serialized on the JavaScript thread, queued and uploaded whole.
 - `@tracewayapp/opamp`: the wire codec no longer needs `TextEncoder`/`TextDecoder` (Hermes got `TextDecoder` late);
   `utf8Encode` and `utf8Decode` are exported.
 

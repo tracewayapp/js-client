@@ -129,6 +129,16 @@ const MAX_SESSION_BYTES = 50 * 1024 * 1024;
 const MAX_SESSION_EVENTS = 10_000;
 /** Marker events an `emit` action may set off through other triggers, one inside the other. */
 const MAX_EMIT_DEPTH = 4;
+/** Characters of a message or log line (`captureMessage`, `log`), as of a console line. */
+const MAX_BODY_CHARS = 16_384;
+/** Characters of one attribute value: an exception's message or stack, action data, an address. */
+const MAX_ATTRIBUTE_CHARS = 65_536;
+
+function cut(text: string): string {
+  return typeof text === "string" && text.length > MAX_BODY_CHARS
+    ? text.slice(0, MAX_BODY_CHARS)
+    : text;
+}
 
 export const DEFAULT_IGNORE_PATTERNS: Array<string | RegExp> = [
   "Network request failed",
@@ -544,6 +554,7 @@ export class TracewayReactNativeClient {
     // Providers of the SDK's own: an app that runs its own OpenTelemetry keeps its globals.
     this.loggerProvider = new LoggerProvider({
       resource,
+      logRecordLimits: { attributeValueLengthLimit: MAX_ATTRIBUTE_CHARS },
       processors: [new ControlLogProcessor(() => this.router, this.logSink)],
     });
     this.tracerProvider = new TracerProvider({
@@ -664,16 +675,8 @@ export class TracewayReactNativeClient {
     let err: Error;
     if (error instanceof Error) err = error;
     else {
-      let message: string;
-      try {
-        message =
-          typeof error === "string"
-            ? error
-            : (JSON.stringify(error) ?? String(error));
-      } catch {
-        message = "Non-Error exception (unserializable thrown value)";
-      }
-      err = new Error(message);
+      // Written without running the value's code (`toJSON`, getters), and bounded.
+      err = new Error(cut(typeof error === "string" ? error : safeJson(error)));
     }
     this.thrown = error;
     this.logger?.emit({
@@ -694,7 +697,7 @@ export class TracewayReactNativeClient {
       eventName: EVENT_MESSAGE,
       severityNumber: SeverityNumber.INFO,
       severityText: "INFO",
-      body: message,
+      body: cut(message),
       attributes: { ...attributes },
     });
   }
@@ -709,7 +712,7 @@ export class TracewayReactNativeClient {
     this.logger?.emit({
       severityNumber: severityNumberOf(severity),
       severityText: severity.toUpperCase(),
-      body: message,
+      body: cut(message),
       attributes: {
         ...this.globalAttributes,
         ...attributes,
