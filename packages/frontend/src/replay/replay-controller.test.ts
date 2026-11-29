@@ -282,6 +282,80 @@ describe("ReplayController", () => {
     session.stop();
   });
 
+  it("streaming, uploads no clip without a full snapshot after the hidden tab's segment left (js-r5)", async () => {
+    const { sent, session, replay } = setup();
+    await started(replay, "stream");
+    const t0 = Date.now();
+    emit!({ type: 4, timestamp: t0, data: {} });
+    emit!({ type: 2, timestamp: t0, data: {} });
+    emit!({ type: 3, timestamp: t0 + 1_000, data: { source: 2 } });
+    replay.onHidden();
+    expect(sent).toHaveLength(1);
+    // The hidden page changes a little (a poll fails), then throws.
+    emit!({ type: 3, timestamp: t0 + 2_000, data: { source: 0 } });
+    replay.flush(60_000, "exception-while-hidden");
+    const clips = sent.flat().filter((segment) => segment.exceptionId);
+    expect(clips.map((clip) => clip.events.map((event: any) => event.type))).toEqual([]);
+    expect(replay.lastFlushSegments).toBe(0);
+    // The session still gets those events with its next segment.
+    replay.onHidden();
+    expect(sent.at(-1)![0]).toMatchObject({ sessionId: session.currentId(), segmentIndex: 1 });
+    replay.stop();
+    session.stop();
+  });
+
+  it.each(["buffer", "stream"] as const)("%s: uploads no clip without a full snapshot after the session ended (js-r5)", async (mode) => {
+    const { sent, session, replay } = setup();
+    await started(replay, mode);
+    const t0 = Date.now();
+    emit!({ type: 4, timestamp: t0, data: {} });
+    emit!({ type: 2, timestamp: t0, data: {} });
+    emit!({ type: 3, timestamp: t0 + 1_000, data: { source: 2 } });
+    // 15 minutes without input: the session ends, and the page stays open.
+    replay.onSessionEnd(false);
+    session.close();
+    const before = sent.length;
+    emit!({ type: 3, timestamp: t0 + 2_000, data: { source: 0 } });
+    replay.flush(60_000, "exception-after-session-end");
+    // Buffering, the ended session's last segment is inside the lookback and goes up for the exception: it has
+    // the snapshot. The events after it, which belong to no session, do not go up without one.
+    const expected = mode === "buffer" ? [[4, 2, 3]] : [];
+    expect(sent.slice(before).flat().map((clip) => clip.events.map((event: any) => event.type))).toEqual(expected);
+    expect(replay.lastFlushSegments).toBe(expected.length);
+    replay.stop();
+    session.stop();
+  });
+
+  it("buffering, an exception's clip is one request of two session segments with the same exceptionId (js-r1)", async () => {
+    // What the server has to play as one clip: the default lookback (30 s) is one segment long, so on a page open
+    // longer than that the last completed segment is inside it, next to the one in progress.
+    const exceptionId = "0195f2a0-0000-7000-8000-00000000r1r1";
+    const { sent, session, replay } = setup();
+    await started(replay, "buffer");
+    const t0 = Date.now();
+    emit!({ type: 4, timestamp: t0 - 40_000, data: {} });
+    emit!({ type: 2, timestamp: t0 - 40_000, data: {} });
+    // Fills the first segment; the mock's snapshot starts the second.
+    emit!({ type: 3, timestamp: t0 - 5_000, data: { source: 2 } });
+    emit!({ type: 3, timestamp: t0 + 1, data: { source: 2 } });
+    replay.flush(30_000, exceptionId);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.map((segment) => ({
+      sessionId: segment.sessionId,
+      segmentIndex: segment.segmentIndex,
+      exceptionId: segment.exceptionId,
+      types: segment.events.map((event: any) => event.type),
+    }))).toEqual([
+      { sessionId: session.currentId(), segmentIndex: 0, exceptionId, types: [4, 2, 3] },
+      { sessionId: session.currentId(), segmentIndex: 1, exceptionId, types: [4, 2, 3] },
+    ]);
+    // The second continues the first: neither alone is the 30 seconds before the error.
+    expect(Date.parse(sent[0]![0]!.endedAt!)).toBeLessThanOrEqual(Date.parse(sent[0]![1]!.startedAt!));
+    expect(replay.lastFlushSegments).toBe(2);
+    replay.stop();
+    session.stop();
+  });
+
   it("forgets what it kept when switched off", async () => {
     const { sent, session, replay } = setup();
     await started(replay, "buffer");

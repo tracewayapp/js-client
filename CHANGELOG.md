@@ -261,6 +261,10 @@ Fixes:
   cross-tab lock) are given up after 10 seconds, as the OTLP exporters already were. `flush()` and `shutdown()`
   waited on all three and never resolved. A replay body that `CompressionStream` does not finish within 5 seconds
   is compressed in JavaScript. Requests of a closing page (keepalive) are unchanged.
+- An exception's replay clip is no longer uploaded without a full snapshot. Streaming, after the tab was hidden
+  (its segment leaves at once), and in either mode after the session ended for inactivity, the events recorded
+  since have no snapshot: the issue showed "This replay cannot be played", while the exception said a replay was
+  uploaded. Nothing is uploaded then, and the exception carries `traceway.replay.status: "buffer_unavailable"`.
 
 ### React Native (`@tracewayapp/react-native`): OpenTelemetry from JavaScript, session replay from the native SDKs
 
