@@ -47,7 +47,7 @@ The package is plain JavaScript — no native modules, no `pod install`, no Grad
 
 ## Quick Start
 
-Wrap your app in `TracewayProvider` from your entry component (typically `App.tsx`). Mounting the provider runs `init(...)` once, which installs the `ErrorUtils` global handler, the `fetch` / XHR wrappers, and the console mirror. The provider also acts as an error boundary — render-time exceptions are captured and re-thrown automatically.
+Wrap your app in `TracewayProvider` from your entry component (typically `App.tsx`). Mounting the provider runs `init(...)`, which installs the `ErrorUtils` global handler, the `fetch` / XHR wrappers, and the console mirror. `init()` never throws: with a connection string it cannot use (a build without its environment variable, a string that is not `token@url`) it logs one `console.warn` and the SDK stays off, every other function a no-op, and the app renders as usual. Once it has started, calling it again does nothing, so a provider that mounts a second time installs nothing twice. The provider also acts as an error boundary — render-time exceptions are captured and re-thrown automatically.
 
 ```tsx
 import { TracewayProvider } from "@tracewayapp/react-native";
@@ -105,7 +105,7 @@ Field names mirror the Android and Flutter SDKs and the 1.x browser SDK, so exis
 | `version` | `""` | App version string, attached to every report |
 | `debug` | `false` | Log SDK diagnostics to the console: the device attributes, reports dropped by a filter, failed uploads, a `beforeCapture` that throws |
 | `debounceMs` | `1500` | Milliseconds before flushing batched events |
-| `retryDelayMs` | `10000` | Retry delay on failed uploads |
+| `retryDelayMs` | `10000` | Wait before the first retry of a failed upload. It doubles with every failure in a row, up to 5 minutes, and starts over after an upload that went through. See [Uploads](#uploads) |
 | `ignoreErrors` | `DEFAULT_IGNORE_PATTERNS` | Array of `string \| RegExp` patterns; a report whose text matches any of them is dropped. Passing a list replaces the defaults |
 | `beforeCapture` | none | `(exception) => boolean` — return `false` to drop |
 | `captureLogs` | `true` | Mirror `console.{debug,log,info,warn,error}` calls into the rolling log buffer |
@@ -118,6 +118,10 @@ Field names mirror the Android and Flutter SDKs and the 1.x browser SDK, so exis
 | `captureHttpServerErrors` | `false` | Report every `fetch` response with `status >= 500` as an issue (sent as a message, `isMessage: true`). Applies to `fetch` only: a 5xx from a direct `XMLHttpRequest` call is recorded as a network action but not reported |
 
 `distributedTraceHosts` and `captureHttpServerErrors` live in the `fetch` wrapper, so neither does anything with `captureNetwork: false`.
+
+### Uploads
+
+Reports are batched (`debounceMs`), gzipped and posted with `fetch`. Any 2xx answer is a success. An upload that fails (no network, a 5xx, 408 or 429, no answer within 30 seconds) is tried again after `retryDelayMs`, then after twice that, and so on up to 5 minutes between tries; new errors wait for that retry instead of starting uploads of their own. A 401, 403 or 404 (a wrong token or URL) stops uploads until the app restarts, and any other 4xx drops the report it refused. While uploads fail the SDK keeps the 100 newest errors, each with its logs and actions, in memory only: nothing is stored on the device.
 
 The `DEFAULT_IGNORE_PATTERNS` export contains the built-in `ignoreErrors` list (`Network request failed`, `Failed to fetch`, timeouts, generic 4xx, etc.) — you can extend it rather than replace it:
 
@@ -294,9 +298,9 @@ For each captured exception or message: `device info < global scope < per-call`.
 - **Uncaught throws** on the JS thread via `ErrorUtils.setGlobalHandler` — this is RN's equivalent of `window.onerror`. RN's red-box dev overlay still appears; we forward to the previous handler.
 - **Unhandled promise rejections are not captured.** The SDK installs only the `ErrorUtils` global handler, and React Native does not route unhandled rejections through it (it hands them to its own rejection tracking), so the SDK never sees them. Catch them yourself and call `captureException`.
 - **`fetch` calls** — wrapped at install time. Method, URL, status, duration, byte counts.
-- **`XMLHttpRequest` calls** — RN polyfills XHR (and `fetch` is implemented on top of it on some platforms); both paths are covered.
+- **`XMLHttpRequest` calls** — RN polyfills XHR, and its `fetch` is implemented on top of it. A `fetch` call is recorded once, by the `fetch` wrapper; a request the app makes with `XMLHttpRequest` directly is recorded by the XHR wrapper.
 - **Render errors** — `<TracewayProvider>` itself acts as an error boundary: exceptions thrown during render or in lifecycle methods are captured and re-thrown so the app behaves exactly as without Traceway.
-- **Console output** — `console.{debug,log,info,warn,error}` is mirrored into the log buffer that rides along the next exception.
+- **Console output** — `console.{debug,log,info,warn,error}` is mirrored into the log buffer that rides along the next exception. A line keeps at most 16,384 characters; of a logged object the SDK reads its own data properties only (no getter and no `toJSON` of the app runs), six levels deep and a thousand values at most.
 
 ## Release Builds and Source Maps
 

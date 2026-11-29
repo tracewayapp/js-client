@@ -315,8 +315,18 @@ event leaves before the replay, whose keepalive budget leaves it room. The Index
 reopened when the browser closes it (`onclose`, `onversionchange`, one retry).
 
 `Outbox` retries with backoff while the page is open and drains on `online`, visibility recovery, and startup. Web
-Locks serialize drains between tabs. Pruning on drain retains at most 200 batches, at most 24 hours old, below 8
-attempts. Export policy is rechecked for live batches and persisted JSON requests. Turning persistence off stops
+Locks serialize drains between tabs. Pruning on drain retains at most 200 batches and 8 MiB of them (the newest), at
+most 24 hours old, below 8 attempts. A batch the server refused (a 4xx other than 408 and 429, `OtlpRefused`) never
+enters it.
+
+The OTLP exporters send through `OtlpFetchTransport` (`transport/otlp-fetch.ts`), which takes the place of the
+exporters' own transport (`sending()` in `client.ts` swaps it behind the exporter's private delegate, and a unit
+test fails if an OpenTelemetry upgrade changes that shape). It gzips bodies of 1 KB and more with the browser's
+`CompressionStream` for Traceway's own endpoints, never for a `telemetry` destination, and keeps the keepalive
+accounting (60 KB and nine requests in flight), the timeout and the retries of the transport it replaces. `BodyEncoder`
+also serves the outbox's and the metrics recorder's uploads. A hidden or closing page sends uncompressed: the client
+calls `encoder.pageHidden()` from its hidden and unload hooks, which also lets a body that is still being compressed
+leave at once. Export policy is rechecked for live batches and persisted JSON requests. Turning persistence off stops
 its timers and clears stored telemetry; the remote-config cache is separate.
 
 ### Replay
@@ -972,7 +982,7 @@ Both the frontend and backend SDKs expose a graceful-shutdown method that drains
 | Option | Default | Description |
 |--------|---------|-------------|
 | `debounceMs` | `1500` | Delay before batching and sending exceptions |
-| `retryDelayMs` | `10000` | Delay before retrying a failed sync |
+| `retryDelayMs` | `10000` | Delay before the first retry of a failed sync; doubles up to 5 minutes |
 
 ```ts
 // Wait for flush to complete (no timeout)
