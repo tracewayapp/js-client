@@ -221,7 +221,7 @@ export class SessionRecorder {
   private store(event: eventWithTime): void {
     // An event that could not be masked is not kept: losing it costs part of the replay, keeping it could show
     // what the page masks.
-    if (!guarded("mask", () => (maskEvent(event, this.node), true), false))
+    if (!guarded("mask", () => (maskEvent(event, this.node, this.maskAllInputs), true), false))
       return;
     // Every policy passes the segment: an image whose inline source is removed keeps its box.
     const segment = this.current.images;

@@ -85,6 +85,27 @@ describe("maskEvent", () => {
     expect(open.text).toBe("hello");
   });
 
+  it("records an empty masked field as empty: not the value attribute or textarea text it was rendered with (js-r2)", () => {
+    const fields = () => [
+      { type: 2, id: 1, tagName: "input", attributes: { type: "email", value: "jane@example.com" }, childNodes: [] },
+      { type: 2, id: 2, tagName: "input", attributes: { value: "*****" }, childNodes: [] },
+      { type: 2, id: 3, tagName: "input", attributes: { type: "PASSWORD", value: "hunter2" }, childNodes: [] },
+      { type: 2, id: 4, tagName: "input", attributes: { type: "text", "data-rr-is-password": "true", value: "hunter2" }, childNodes: [] },
+      { type: 2, id: 5, tagName: "textarea", attributes: {}, childNodes: [{ type: 3, id: 6, textContent: "private note" }] },
+      { type: 2, id: 7, tagName: "input", attributes: { type: "submit", value: "Send order" }, childNodes: [] },
+      { type: 2, id: 8, tagName: "input", attributes: { type: "checkbox", value: "newsletter" }, childNodes: [] },
+      { type: 2, id: 9, tagName: "option", attributes: { value: "nl" }, childNodes: [{ type: 3, id: 10, textContent: "Netherlands" }] },
+    ];
+    const values = (nodes: any[]) => nodes.map((node) => node.attributes.value ?? node.childNodes[0]?.textContent);
+    const all = fields();
+    maskEvent(event(2, { node: { type: 0, id: 0, childNodes: all } }), () => null);
+    expect(values(all)).toEqual([undefined, "*****", undefined, undefined, "", "Send order", "newsletter", "nl"]);
+    // maskAllInputs off: passwords only, in a snapshot and in a node added later.
+    const passwords = fields();
+    maskEvent(event(3, { source: 0, adds: passwords.map((node) => ({ parentId: 99, nextId: null, node })) }), () => null, false);
+    expect(values(passwords)).toEqual(["jane@example.com", "*****", undefined, undefined, "private note", "Send order", "newsletter", "nl"]);
+  });
+
   it("finds a mask past shadow roots and frames, and none for nodes it cannot place", () => {
     document.body.innerHTML = `<div class="traceway-mask"><span id="host"></span></div>`;
     const root = document.querySelector("#host")!.attachShadow({ mode: "open" });

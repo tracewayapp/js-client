@@ -241,6 +241,10 @@ Fixes:
 - `init()` after the page has loaded (a lazily loaded chunk, late hydration) records the landing page's navigation
   and its load timing, which feeds the page load metrics. Both were reported to a logger that was not the SDK's
   yet, and lost.
+- Replay masking: a field the page rendered with a value (`<input value="…">`, `<textarea>text</textarea>`) and that
+  is empty when a snapshot is taken (the user cleared it, or script did) was recorded with the rendered value in
+  clear, with `maskAllInputs` on, and a password field always. rrweb writes `*` only for a field that holds
+  something. An empty masked field is now recorded empty, in snapshots and in fields added later.
 
 ### React Native (`@tracewayapp/react-native`): OpenTelemetry from JavaScript, session replay from the native SDKs
 

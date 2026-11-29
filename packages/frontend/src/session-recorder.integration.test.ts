@@ -241,6 +241,66 @@ describe("maskAllInputs with the real recorder", () => {
   });
 });
 
+describe("a prefilled field that is empty when it is recorded (js-r2)", () => {
+  // The `value` attribute and a textarea's text are what the page rendered; `.value = ""` is the user clearing it.
+  const fields = `<input id="email" type="email" value="jane@example.com"><textarea id="note">private note</textarea>
+    <input id="secret" type="password" value="hunter2-default">`;
+  const clear = (root: ParentNode) =>
+    root.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>("input, textarea").forEach((field) => { field.value = ""; });
+  const observed = async (text: string) => {
+    document.querySelector("p")!.textContent = text;
+    await vi.waitFor(() => expect(JSON.stringify(recorder!.getClipEvents())).toContain(text));
+    return JSON.stringify(recorder!.getClipEvents());
+  };
+  const recordedOf = (json: string, secrets: string[]) => secrets.filter((secret) => json.includes(secret));
+
+  it("leaves what was prefilled out of the snapshot", async () => {
+    document.body.innerHTML = fields + "<p>before</p>";
+    clear(document);
+    recorder = new SessionRecorder();
+    await recorder.start({});
+    const snapshot = recorder.getClipEvents().find((event) => event.type === EventType.FullSnapshot);
+    expect(recordedOf(JSON.stringify(snapshot), ["jane@example.com", "private note", "hunter2-default"])).toEqual([]);
+  });
+
+  it("leaves it out of a field added after the snapshot, of a changed value attribute and of new textarea text", async () => {
+    document.body.innerHTML = "<p>before</p>";
+    recorder = new SessionRecorder();
+    await recorder.start({});
+    const form = document.createElement("form");
+    form.innerHTML = fields;
+    clear(form);
+    document.body.append(form);
+    form.querySelector("#email")!.setAttribute("value", "john@example.com");
+    form.querySelector("#secret")!.setAttribute("value", "hunter3-attribute");
+    await observed("fields added");
+    form.querySelector("#email")!.setAttribute("value", "jack@example.com");
+    form.querySelector("#secret")!.setAttribute("value", "hunter4-attribute");
+    form.querySelector("#note")!.textContent = "second private note";
+    await observed("attributes changed");
+    form.querySelector("#note")!.firstChild!.textContent = "third private note";
+    expect(recordedOf(await observed("text changed"), [
+      "jane@example.com", "john@example.com", "private note", "hunter2-default", "hunter3-attribute",
+      "jack@example.com", "hunter4-attribute", "second private note", "third private note",
+    ])).toEqual([]);
+  });
+
+  it("maskAllInputs off: a password is still never recorded, other fields are", async () => {
+    document.body.innerHTML = fields + "<p>before</p>";
+    clear(document);
+    recorder = new SessionRecorder();
+    await recorder.start({ maskAllInputs: false });
+    const form = document.createElement("form");
+    form.innerHTML = fields.replace("hunter2-default", "hunter5-added");
+    clear(form);
+    document.body.append(form);
+    const json = await observed("fields added");
+    expect(recordedOf(json, ["hunter2-default", "hunter5-added"])).toEqual([]);
+    expect(json).toContain("jane@example.com");
+    expect(json).toContain("private note");
+  });
+});
+
 describe("replay.images with the real recorder (§14.5)", () => {
   const page = `
     <img id="photo" src="https://app.test/photo.jpg">

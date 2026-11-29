@@ -52,27 +52,55 @@ const hasMask = (node: any): boolean =>
 
 const isStyle = (node: Node | null | undefined): boolean => /^style$/i.test(node?.nodeName ?? "");
 
+/** The `<input>` types whose `value` is a label or a fixed choice: never masked (see `MASKED_INPUTS`). */
+const OPEN_INPUT = /^(?:checkbox|radio|submit|button|reset|image)$/i;
+
+/**
+ * Whether a serialized element is a field rrweb records as `*`: every text field, `<textarea>` and `<select>` with
+ * `maskAllInputs`, a password always. An unknown `type` is a text field, as in a browser.
+ */
+function maskedField(node: any, allInputs: boolean): boolean {
+  if (node.tagName !== "input") return allInputs && /^(?:textarea|select)$/.test(node.tagName);
+  const type = String(node.attributes?.type ?? "");
+  return allInputs
+    ? !OPEN_INPUT.test(type)
+    : /^password$/i.test(type) || node.attributes?.["data-rr-is-password"] !== undefined;
+}
+
+/**
+ * rrweb writes `*` for what a masked field holds, and nothing when it is empty: the `value` attribute and the
+ * textarea text the page rendered then stay as they are, in clear. An empty field is recorded empty.
+ */
+function emptyField(node: any): void {
+  const value = node.attributes?.value;
+  if (typeof value === "string" && /[^*]/.test(value)) delete node.attributes.value;
+  if (node.tagName === "textarea")
+    for (const child of node.childNodes ?? []) if (typeof child?.textContent === "string") child.textContent = "";
+}
+
 /** `css`: the node is the text of a `<style>`, which rrweb does not mark; it stays as it is. */
-function maskNode(node: any, masked: boolean, css: boolean): void {
+function maskNode(node: any, masked: boolean, css: boolean, allInputs: boolean): void {
   if (!node) return;
+  if (node.type === 2 && maskedField(node, allInputs)) emptyField(node);
   masked ||= hasMask(node);
   if (masked) {
     if (node.type === 2) maskAttributes(node.attributes);
     else if (typeof node.textContent === "string" && !css)
       node.textContent = stars(node.textContent);
   }
-  node.childNodes?.forEach((child: unknown) => maskNode(child, masked, node.tagName === "style"));
+  node.childNodes?.forEach((child: unknown) => maskNode(child, masked, node.tagName === "style", allInputs));
 }
 
 /**
  * What rrweb leaves visible of a `traceway-mask` element, hidden in an event before it is kept: attribute values
  * (`title`, `aria-label`, `placeholder`, `data-*`, the `value` of buttons and of fields when inputs are not all
  * masked), the pictures of `style` and `src` attributes, what is typed into a field, and text added or changed after
- * the snapshot inside shadow roots and same-origin frames, where rrweb's own check stops.
+ * the snapshot inside shadow roots and same-origin frames, where rrweb's own check stops. Anywhere on the page: what
+ * a masked field (`allInputs`: `maskAllInputs`; a password always) was rendered with, when the field is empty.
  */
-export function maskEvent(event: eventWithTime, live: (id: number) => Node | null): void {
+export function maskEvent(event: eventWithTime, live: (id: number) => Node | null, allInputs = true): void {
   const data = event.data as any;
-  if (event.type === 2) maskNode(data?.node, false, false);
+  if (event.type === 2) maskNode(data?.node, false, false, allInputs);
   if (event.type !== 3 || !data) return;
   if (data.source === 0) {
     // A node added in this event answers for the children added with it.
@@ -80,7 +108,7 @@ export function maskEvent(event: eventWithTime, live: (id: number) => Node | nul
     for (const add of data.adds ?? []) {
       const parent = live(add.parentId);
       const masked = known.get(add.parentId) ?? inMask(parent);
-      maskNode(add.node, masked, isStyle(parent));
+      maskNode(add.node, masked, isStyle(parent), allInputs);
       if (add.node) known.set(add.node.id, masked || hasMask(add.node));
     }
     for (const text of data.texts ?? []) {
