@@ -1,0 +1,7 @@
+app/node_modules/
+app/dist-*/
+# Results: the CI runs write fieldtest/out/, a workstation writes into the sdk-field-test checkout.
+out/
+results/
+# The vendored SDK packages the app's lock installs (the repo ignores *.tgz).
+!app/vendor/*.tgz

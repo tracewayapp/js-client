@@ -1,0 +1,32 @@
+{
+  "name": "fieldmart-web",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Fieldmart, the SDK field-test store, as a React web app. Not published.",
+  "type": "module",
+  "scripts": {
+    "build:off": "vite build --mode off",
+    "build:sdk": "vite build --mode sdk",
+    "build": "npm run build:off && npm run build:sdk",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test:unit": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@tanstack/react-virtual": "3.14.28",
+    "@tracewayapp/core": "file:vendor/tracewayapp-core-2.1.0.tgz",
+    "@tracewayapp/frontend": "file:vendor/tracewayapp-frontend-2.1.0.tgz",
+    "@tracewayapp/opamp": "file:vendor/tracewayapp-opamp-2.1.0.tgz",
+    "@tracewayapp/react": "file:vendor/tracewayapp-react-2.1.0.tgz",
+    "lightweight-charts": "5.3.0",
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
+    "react-router-dom": "6.30.6"
+  },
+  "devDependencies": {
+    "@types/react": "18.3.32",
+    "@types/react-dom": "18.3.7",
+    "@vitejs/plugin-react": "4.7.0",
+    "typescript": "5.9.3",
+    "vite": "5.4.21"
+  }
+}
