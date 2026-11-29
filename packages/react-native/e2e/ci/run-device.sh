@@ -26,9 +26,21 @@ fi
 
 # Maestro saves the flow's screenshots under the directory it runs in.
 mkdir -p "$OUT/screens"
+journey() {
+  (cd "$OUT" && maestro test --format junit --output "$OUT/maestro.xml" \
+    --debug-output "$OUT/maestro-debug" --flatten-debug-output "$E2E/flow.yaml")
+}
 status=0
-(cd "$OUT" && maestro test --format junit --output "$OUT/maestro.xml" \
-  --debug-output "$OUT/maestro-debug" --flatten-debug-output "$E2E/flow.yaml") || status=$?
+journey || status=$?
+# No report means Maestro's driver never came up on the device, which a busy runner does now and then: the
+# journey did not start, so it is started once more.
+if [ "$status" -ne 0 ] && [ ! -s "$OUT/maestro.xml" ]; then
+  echo "Maestro did not start the journey (exit $status); trying once more"
+  mv "$OUT/maestro-debug" "$OUT/maestro-debug-first" 2>/dev/null || true
+  sleep 15
+  status=0
+  journey || status=$?
+fi
 crash=0
 if [ "$status" -eq 0 ]; then
   (cd "$OUT" && maestro test --format junit --output "$OUT/maestro-crash.xml" \
