@@ -347,6 +347,9 @@ Fixes:
   characters, the text of `captureMessage()` and `log()` 16,384, and `captureException` of a value that is not an
   Error writes it as bounded JSON without running its `toJSON` or getters. A 2 MB response passed as the error was
   serialized on the JavaScript thread, queued and uploaded whole.
+- A new session's `session.start`, and an exception right after it, no longer carry the `traceway.collection.*`
+  counters of the session before (its telemetry, and the recorder's counters as last read): a fresh session could
+  say that data was dropped.
 - `@tracewayapp/opamp`: the wire codec no longer needs `TextEncoder`/`TextDecoder` (Hermes got `TextDecoder` late);
   `utf8Encode` and `utf8Decode` are exported.
 

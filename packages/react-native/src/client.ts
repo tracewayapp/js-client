@@ -931,11 +931,7 @@ export class TracewayReactNativeClient {
       ["errors", "control"].includes(classifyLog(item.record.eventName))
     )
       return true;
-    const session = this.sessions.currentId();
-    if (session !== this.budgetSession) {
-      this.budgetSession = session;
-      this.sessionBytes = this.sessionEvents = this.sessionDropped = 0;
-    }
+    this.budgetOf(this.sessions.currentId());
     const bytes = utf8Length(
       item.kind === "stored" ? item.batch.body : recordJson(item),
     );
@@ -951,6 +947,13 @@ export class TracewayReactNativeClient {
     this.sessionBytes += bytes;
     this.sessionEvents++;
     return true;
+  }
+
+  /** The upload budget counts one session: another session starts at zero. */
+  private budgetOf(session: string | null): void {
+    if (session === this.budgetSession) return;
+    this.budgetSession = session;
+    this.sessionBytes = this.sessionEvents = this.sessionDropped = 0;
   }
 
   /** What the session uploaded: its telemetry, counted here, plus the replay the native recorder counted. */
@@ -1705,6 +1708,9 @@ export class TracewayReactNativeClient {
   }
 
   private onSessionStart(session: SessionInfo, resumed: boolean): void {
+    // First: the session's own start event and an error right after it state the budget, and neither is counted
+    // against it, so nothing else would have reset the session before's numbers yet.
+    this.budgetOf(session.id);
     this.healthDelayMs = HEALTH_DELAY_MS;
     this.healthReported = false;
     this.triggers.resetSession();

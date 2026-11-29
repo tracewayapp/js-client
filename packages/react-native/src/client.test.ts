@@ -429,6 +429,79 @@ describe("the app's lifecycle", () => {
       vi.useRealTimers();
     }
   });
+  it("a new session's first records count that session's uploads, not the one before (js-n9)", async () => {
+    installFakeNative();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const sdk = start({
+        sessionTimeoutMs: 60_000,
+        collection: { signals: { custom: { mode: "stream" } } },
+      });
+      await settle();
+      const first = sdk.currentSessionId();
+      for (let i = 0; i < 20; i++) sdk.track("cart.item_added", { index: i });
+      AppState.emit("background");
+      vi.setSystemTime(Date.now() + 5 * 60_000);
+      AppState.emit("active");
+      const second = sdk.currentSessionId();
+      expect(second).not.toBe(first);
+      // Before anything else is admitted in the new session, an error is reported in it.
+      sdk.captureException(new Error("first thing in the new session"));
+      // The recorder's counters have been read again by now.
+      await settle();
+      sdk.captureException(new Error("later in the new session"));
+      const records = await exported();
+      const startOf = named(records, "session.start").find((r) => r.attributes["session.id"] === second)!;
+      const [error, later] = named(records, "exception");
+      const counted = (record: ReadableLogRecord) =>
+        [record.attributes["traceway.collection.events"], record.attributes["traceway.collection.bytes"]];
+      // 12 events and 2048 bytes are the fake native recorder's own counters (test/fake-native.ts).
+      expect({ start: counted(startOf), error: counted(error!), later: counted(later!) }).toEqual({
+        start: [0, 0],
+        error: [0, 0],
+        later: [12, 2048],
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it("a new session's first records do not carry the recorder's counters of the session before (js-n9)", async () => {
+    // The native recorder counts per session; JavaScript keeps what it last read for up to 30 seconds.
+    let recording: string | null = null;
+    let first: string | null = null;
+    installFakeNative({
+      replaySetSession: vi.fn((id: string | null) => {
+        recording = id;
+      }),
+      replayStats: vi.fn(async () => ({
+        "traceway.collection.bytes": recording === first ? 900_000 : 0,
+        "traceway.collection.events": recording === first ? 500 : 0,
+        "traceway.collection.dropped": recording === first ? 3 : 0,
+        "traceway.replay.failed_segments": 0,
+      })),
+    });
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const sdk = start({ sessionTimeoutMs: 60_000 });
+      first = sdk.currentSessionId();
+      await settle();
+      AppState.emit("background");
+      await settle();
+      vi.setSystemTime(Date.now() + 5 * 60_000);
+      AppState.emit("active");
+      const second = sdk.currentSessionId();
+      expect(second).not.toBe(first);
+      const records = await exported();
+      const startOf = named(records, "session.start").find((r) => r.attributes["session.id"] === second)!;
+      expect({
+        events: startOf.attributes["traceway.collection.events"],
+        bytes: startOf.attributes["traceway.collection.bytes"],
+        dropped: startOf.attributes["traceway.collection.dropped"],
+      }).toEqual({ events: 0, bytes: 0, dropped: 0 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("uncaught errors", () => {
