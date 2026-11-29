@@ -174,16 +174,21 @@ describe("traceway", () => {
       expect(span.startedAt).toBeGreaterThan(0);
     });
 
-    it("should end span with duration in nanoseconds", async () => {
-      const span = startSpan("test-operation");
-      await new Promise((r) => setTimeout(r, 10));
-      const ended = endSpan(span);
+    it("should end span with duration in nanoseconds", () => {
+      // On a fake clock: a real 10 ms timer can fire when Date.now() has moved 9 ms, which failed this test in CI.
+      vi.useFakeTimers();
+      try {
+        const span = startSpan("test-operation");
+        vi.advanceTimersByTime(10);
+        const ended = endSpan(span);
 
-      expect(ended.id).toBe(span.id);
-      expect(ended.name).toBe(span.name);
-      expect(ended.startTime).toBe(span.startTime);
-      expect(ended.duration).toBeGreaterThan(0);
-      expect(ended.duration).toBeGreaterThanOrEqual(10_000_000);
+        expect(ended.id).toBe(span.id);
+        expect(ended.name).toBe(span.name);
+        expect(ended.startTime).toBe(span.startTime);
+        expect(ended.duration).toBe(10_000_000);
+      } finally {
+        vi.useRealTimers();
+      }
     });
   });
 
