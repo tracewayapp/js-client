@@ -212,7 +212,46 @@ export class Input {
     return this.targetLocator(this.page.locator(sel(id)).first(), id, reveal);
   }
 
+  /**
+   * A row of a virtualized list is in the DOM only near the view. With `reveal`, a target whose id ends in a number
+   * that is not there yet is brought in by dragging its list with a finger towards it: the direction from the
+   * numbers of the rows of the same list that are there (fm-feed-row-5004 → fm-feed-row-*). Then `reveal` as usual.
+   */
+  async bringIntoDom(loc, label) {
+    const m = /^(.*\D)(\d+)$/.exec(label ?? "");
+    if (!m) return 0;
+    let drags = 0;
+    for (; drags < 12 && !(await loc.count()); drags++) {
+      const plan = await this.page.evaluate(({ prefix, n }) => {
+        const rows = [...document.querySelectorAll(`[data-testid^="${prefix}"]`)]
+          .map((el) => ({ el, n: Number(el.getAttribute("data-testid").slice(prefix.length)) }))
+          .filter((r) => Number.isInteger(r.n));
+        if (!rows.length) return null;
+        const ns = rows.map((r) => r.n);
+        const dir = n > Math.max(...ns) ? 1 : n < Math.min(...ns) ? -1 : 0;
+        let scroller = rows[0].el.parentElement;
+        while (scroller && scroller !== document.body) {
+          const cs = getComputedStyle(scroller);
+          if (/(auto|scroll)/.test(cs.overflowY) && scroller.scrollHeight > scroller.clientHeight + 1) break;
+          scroller = scroller.parentElement;
+        }
+        const r = (scroller && scroller !== document.body ? scroller : document.documentElement).getBoundingClientRect();
+        const top = Math.max(r.top, 0), bottom = Math.min(r.bottom, innerHeight);
+        return { dir, x: r.left + Math.min(r.width, innerWidth) / 2, top, bottom };
+      }, { prefix: m[1], n: Number(m[2]) });
+      if (!plan || !plan.dir) break;
+      const h = plan.bottom - plan.top;
+      // content forward: the finger moves up
+      const from = { x: plan.x, y: plan.dir > 0 ? plan.top + h * 0.75 : plan.top + h * 0.25 };
+      const to = { x: plan.x, y: plan.dir > 0 ? plan.top + h * 0.25 - TOUCH_SLOP : plan.top + h * 0.75 + TOUCH_SLOP };
+      await this.slowDrag(from, to);
+    }
+    if (drags) this.log?.(`  reveal ${label}: ${drags} drag(s) to bring it into the list`);
+    return drags;
+  }
+
   async targetLocator(loc, label, reveal = false) {
+    if (reveal && !(await loc.count())) await this.bringIntoDom(loc, label);
     await loc.waitFor({ state: "attached", timeout: 5000 });
     if (reveal) await this.reveal(loc, label);
     let t = await this.hitBox(loc);
