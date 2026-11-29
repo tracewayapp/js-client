@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { eventWithTime } from "@rrweb/types";
 import { ImageInliner, MAX_SESSION_IMAGE_BYTES, ReplaySegmentImages } from "./inline-images.js";
+import type { PictureCopy } from "./off-thread.js";
 
 interface Drawn {
   width: number;
@@ -568,5 +569,79 @@ describe("ImageInliner", () => {
     expect(drawn).toEqual([]);
     inliner.inline(snapshot([added]));
     expect(added.node.attributes.rr_dataURL).toMatch(/^data:image\/jpeg/);
+  });
+});
+
+describe("ImageInliner off the main thread (capture pacing)", () => {
+  /** The SDK's Worker, as the inliner sees it. */
+  function worker(make: (image: HTMLImageElement) => PictureCopy | Promise<PictureCopy>) {
+    const state = { available: true };
+    return {
+      state,
+      pictures: () => state.available,
+      picture: vi.fn(async (image: HTMLImageElement, _width: number, _height: number, _limits: object) => make(image)),
+    };
+  }
+  function inliner(pictures: Array<ReturnType<typeof picture>>, off: ReturnType<typeof worker>, loadCors = async (): Promise<HTMLImageElement | null> => null) {
+    const byId = new Map<number, Node>(pictures.map((p) => [p.node.id, p.img]));
+    return new ImageInliner((id) => byId.get(id) ?? null, 10_000, loadCors, off);
+  }
+
+  it("hands a picture it may read to the Worker and puts the copy into the snapshot; nothing is drawn on the page", async () => {
+    const own = picture([600, 400], [150, 100], `${location.origin}/own.jpg`);
+    const off = worker(() => ({ url: "data:image/jpeg;base64,BBBB" }));
+    const segment = new ReplaySegmentImages();
+    const copies = inliner([own], off);
+    copies.inline(snapshot([own]), true, segment);
+    expect(own.node.attributes.rr_dataURL).toBeUndefined();
+    await tick();
+    expect(own.node.attributes.rr_dataURL).toBe("data:image/jpeg;base64,BBBB");
+    expect(off.picture).toHaveBeenCalledWith(own.img, 150, 100, { maxPngSide: 192, maxBytes: 48 * 1024, quality: 0.45 });
+    expect(drawn).toEqual([]);
+    expect(copies.bytes).toBe("data:image/jpeg;base64,BBBB".length);
+    // The next snapshot takes the copy it has.
+    copies.inline(snapshot([own]), true, new ReplaySegmentImages());
+    expect(off.picture).toHaveBeenCalledTimes(1);
+  });
+
+  it("reads the CORS copy of a picture of another origin at once, instead of handing over one it may not read", async () => {
+    const foreign = picture([200, 200], [100, 100], "https://cdn.other.test/a.jpg");
+    const copy = loadedCopy(200, 200);
+    const loadCors = vi.fn(async (_url: string, _referrerPolicy: string) => copy);
+    const off = worker((image) => (image === copy ? { url: "data:image/jpeg;base64,CCCC" } : { tainted: true }));
+    const copies = inliner([foreign], off, loadCors);
+    copies.inline(snapshot([foreign]), true, new ReplaySegmentImages());
+    await tick();
+    expect(loadCors.mock.calls.map(([url]) => url)).toEqual(["https://cdn.other.test/a.jpg"]);
+    expect(off.picture.mock.calls.map(([image]) => image)).toEqual([copy]);
+    expect(foreign.node.attributes.rr_dataURL).toBe("data:image/jpeg;base64,CCCC");
+  });
+
+  it("lets at most 16 copies be made at a time; the others wait for the next snapshot instead of queueing", async () => {
+    const pictures = Array.from({ length: 17 }, (_, i) => picture([50, 50], [50, 50], `${location.origin}/p${i}.jpg`));
+    const replies: Array<() => void> = [];
+    const off = worker(() => new Promise((resolve) => replies.push(() => resolve({ url: "data:image/jpeg;base64,DDDD" }))));
+    const copies = inliner(pictures, off);
+    copies.inline(snapshot(pictures), true, new ReplaySegmentImages());
+    expect(off.picture).toHaveBeenCalledTimes(16);
+    replies.forEach((reply) => reply());
+    await tick();
+    expect(pictures.filter((p) => p.node.attributes.rr_dataURL)).toHaveLength(16);
+    expect(pictures[16]!.node.attributes.rr_dataURL).toBeUndefined();
+    copies.inline(snapshot(pictures), true, new ReplaySegmentImages());
+    expect(off.picture).toHaveBeenCalledTimes(17);
+  });
+
+  it("takes the work back on the main thread when the Worker fails", async () => {
+    const own = picture([120, 80], [120, 80], `${location.origin}/own.jpg`);
+    const off = worker(() => ({ failed: true }));
+    const copies = inliner([own], off);
+    copies.inline(snapshot([own]), true, new ReplaySegmentImages());
+    await tick();
+    expect(own.node.attributes.rr_dataURL).toBeUndefined();
+    off.state.available = false;
+    copies.inline(snapshot([own]), true, new ReplaySegmentImages());
+    expect(drawn).toEqual([{ width: 120, height: 80, type: "image/jpeg", quality: 0.45 }]);
+    expect(own.node.attributes.rr_dataURL).toMatch(/^data:image\/jpeg/);
   });
 });

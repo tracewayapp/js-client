@@ -359,7 +359,15 @@ canvas (another origin, loaded without `crossorigin`) is loaded again by `loadWi
 with `crossOrigin = "anonymous"`, the page image's `referrerPolicy` and `fetchpriority=low`, at most 16 at a time.
 Its copy goes into the nodes that wait for it while their `ReplaySegmentImages` is not `closed` (the recorder closes
 a segment when it leaves `current`) and into the LRU for the next snapshots; a refused load marks the origin, which
-is not asked again on that page. Mutation adds are only sanitized, never given a copy: when rrweb 2.2's Replayer
+is not asked again on that page. `replay/off-thread.ts` runs that work in a Worker of the SDK's own (inline
+source from a `blob:` URL, started on first use), where the browser has `Worker`, `OffscreenCanvas` and
+`createImageBitmap`: the main thread makes an `ImageBitmap` scaled to the copy's size and transfers it; the Worker
+draws it, scans for alpha, encodes with `convertToBlob` under the same limits and answers a data URL, or `tainted`. A
+picture of another origin the page loaded without `crossorigin` goes straight to its CORS copy. At most 16 copies are
+in flight (`MAX_PENDING_COPIES`); past that a picture waits for the next snapshot. `RecordingsTransport` gzips each
+batch in the same Worker with `CompressionStream`, else with `CompressionStream` on the main thread, else with
+fflate; the keepalive path of a closing page stays synchronous (fflate). A Worker that cannot start (a CSP without
+`blob:` in `worker-src`) or fails gives all of it back to the main thread for the page's life. Mutation adds are only sanitized, never given a copy: when rrweb 2.2's Replayer
 seeks, it builds them into its virtual DOM (rrdom), and rrweb-snapshot's `buildNode` reads `currentSrc` of an `img`
 with `rr_dataURL`, which an rrdom element does not have; the throw loses the rest of the mutation. `ReplaySegmentImages` holds a
 segment's allowance of 131,072 characters of copies; the copy that would go over it removes every `rr_dataURL` the

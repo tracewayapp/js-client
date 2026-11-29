@@ -27,6 +27,10 @@ const server = createServer(async (req, res) => {
     res.setHeader("Content-Type", "text/javascript");
     return res.end(bundle);
   }
+  if (req.url === "/picture.png") {
+    res.setHeader("Content-Type", "image/png");
+    return res.end(png(160, 120, [90, 160, 60]));
+  }
   if (vendor[req.url]) {
     res.setHeader("Content-Type", "text/javascript");
     return res.end(await readFile(new URL(vendor[req.url], import.meta.url)));
@@ -551,6 +555,67 @@ try {
       );
     } finally {
       await pictureContext.close();
+      document = previousConfig;
+    }
+  });
+  await check("picture copies and segment compression run in the SDK's Worker, not on the page's main thread", async () => {
+    const previousConfig = document;
+    document = { replay: { images: "always" } };
+    const workerContext = await browser.newContext();
+    try {
+      // What the page's main thread does with canvases, and what goes to Workers.
+      await workerContext.addInitScript(() => {
+        const counts = (window.__mainThread = { draw: 0, read: 0, encode: 0, workers: 0, ops: [] });
+        const wrap = (proto, name, key) => {
+          const original = proto[name];
+          proto[name] = function (...args) {
+            counts[key]++;
+            return original.apply(this, args);
+          };
+        };
+        wrap(CanvasRenderingContext2D.prototype, "drawImage", "draw");
+        wrap(CanvasRenderingContext2D.prototype, "getImageData", "read");
+        wrap(HTMLCanvasElement.prototype, "toDataURL", "encode");
+        const post = Worker.prototype.postMessage;
+        Worker.prototype.postMessage = function (message, transfer) {
+          counts.ops.push(message?.op);
+          return post.call(this, message, transfer);
+        };
+        const NativeWorker = Worker;
+        window.Worker = function (...args) {
+          counts.workers++;
+          return new NativeWorker(...args);
+        };
+        window.Worker.prototype = NativeWorker.prototype;
+      });
+      const tab = await workerContext.newPage();
+      tab.on("pageerror", (error) => errors.push(error.message));
+      await tab.goto(origin);
+      const session = await tab.evaluate(async (allowed) => {
+        for (const [alt, src] of [["own-picture", "/picture.png"], ["cdn-picture", allowed]]) {
+          const img = new Image();
+          img.alt = alt;
+          img.src = src;
+          await img.decode();
+          document.body.append(img);
+        }
+        Traceway.init({ token: "browser", baseUrl: location.origin, collection: { replay: { images: "always" } } });
+        await Traceway.refreshConfig();
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+        Traceway.captureException(new Error("off the main thread"));
+        await Traceway.flush();
+        return Traceway.currentSessionId();
+      }, `${corsPictures.origin}/worker.png`);
+      const clip = recordings.filter((segment) => segment.sessionId === session);
+      const body = JSON.stringify(clip);
+      for (const alt of ["own-picture", "cdn-picture"])
+        assert.match(body, new RegExp(`"alt":"${alt}"[^}]*"rr_dataURL":"data:image/jpeg;base64,`), `no copy of ${alt}`);
+      const counts = await tab.evaluate(() => window.__mainThread);
+      assert.deepEqual({ draw: counts.draw, read: counts.read, encode: counts.encode }, { draw: 0, read: 0, encode: 0 }, "pictures were drawn or encoded on the main thread");
+      assert.equal(counts.workers, 1);
+      assert(counts.ops.includes("picture") && counts.ops.includes("gzip"), JSON.stringify(counts.ops));
+    } finally {
+      await workerContext.close();
       document = previousConfig;
     }
   });

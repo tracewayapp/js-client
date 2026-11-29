@@ -140,6 +140,10 @@ All ten workspace packages move to 2.1.0 together, as the repo releases them: th
   rrweb's player, when it seeks (the dashboard opens a replay at its end), lose the rest of that change: what the
   page added after a segment started was missing from the replay. A picture added later keeps its URL until the
   next snapshot.
+- The replay's own work around rrweb leaves the page's main thread where the browser allows it: a Worker of the
+  SDK's own scales and encodes the picture copies (`OffscreenCanvas`) and gzips the segments (`CompressionStream`).
+  At most 16 copies are made at a time; past that, a picture waits for the next snapshot. Without a Worker (a
+  Content-Security-Policy without `blob:` workers, an older browser), the work stays on the main thread as before.
 - The replay upload queue holds at most 20 batches; dropped ones are counted in `traceway.replay.failed_segments`.
   Checkpoints over 512 KiB go to IndexedDB only, not to session storage.
 - `metric()` ignores NaN, negative and non-number values.
