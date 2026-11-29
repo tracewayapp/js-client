@@ -319,6 +319,9 @@ Fixes:
   good: nothing more was sent until the app restarted, and `flush()` and `shutdown()` never resolved. A flush (the
   app going to the background or coming back, `flush()`) that tries a waiting batch before its retry is due no
   longer uses up one of its retries: a few switches without a connection used to drop a report within seconds.
+- A trigger whose `emit` action emits the event the trigger itself matches stops after four rounds, as in the
+  browser. It recursed until the stack overflowed: one tracked event became several hundred records, each with a
+  write to native storage.
 - `@tracewayapp/opamp`: the wire codec no longer needs `TextEncoder`/`TextDecoder` (Hermes got `TextDecoder` late);
   `utf8Encode` and `utf8Decode` are exported.
 

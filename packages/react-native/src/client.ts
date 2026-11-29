@@ -127,6 +127,8 @@ const FLUSH_QUEUE_SIZE = 16_384;
 /** A session may upload this much telemetry; replay has the native recorder's own budget. */
 const MAX_SESSION_BYTES = 50 * 1024 * 1024;
 const MAX_SESSION_EVENTS = 10_000;
+/** Marker events an `emit` action may set off through other triggers, one inside the other. */
+const MAX_EMIT_DEPTH = 4;
 
 export const DEFAULT_IGNORE_PATTERNS: Array<string | RegExp> = [
   "Network request failed",
@@ -321,6 +323,7 @@ export class TracewayReactNativeClient {
   private thrown: unknown;
   /** The JavaScript error being recorded ends the process: its replay clip is stored before it does. */
   private fatal = false;
+  private emitDepth = 0;
   private sessionBytes = 0;
   private sessionEvents = 0;
   private sessionDropped = 0;
@@ -1539,11 +1542,18 @@ export class TracewayReactNativeClient {
         this.streamFor([], true, now + action.durationSeconds * 1000);
         return;
       case "emit":
-        this.logger?.emit({
-          eventName: action.eventName,
-          severityNumber: SeverityNumber.INFO,
-          attributes: { ...action.attributes },
-        });
+        // The marker event may fire a trigger itself, even the one that emitted it: a few rounds, not without end.
+        if (this.emitDepth >= MAX_EMIT_DEPTH) return;
+        this.emitDepth++;
+        try {
+          this.logger?.emit({
+            eventName: action.eventName,
+            severityNumber: SeverityNumber.INFO,
+            attributes: { ...action.attributes },
+          });
+        } finally {
+          this.emitDepth--;
+        }
         return;
       case "capture":
         this.startLocalCapture(action, exceptionId, triggerId ?? "local");

@@ -351,6 +351,39 @@ describe("breadcrumbs and triggers", () => {
   });
 });
 
+describe("a trigger whose emit action matches itself (js-n5)", () => {
+  it("stops after a few rounds instead of recursing until the stack overflows", async () => {
+    const { native } = installFakeNative();
+    const sdk = start({
+      collection: {
+        signals: { custom: { mode: "stream" } },
+        triggers: [
+          {
+            id: "loop",
+            steps: [{ match: { key: "event.name", op: "eq", value: "loop.event" } }],
+            actions: [{ type: "emit", eventName: "loop.event" }],
+          },
+        ],
+      },
+    });
+    await settle();
+    native.storageSet!.mockClear();
+    sdk.track("loop.event");
+    const records = await exported();
+    const counts = {
+      events: named(records, "loop.event").length,
+      fired: named(records, "traceway.trigger.fired").length,
+      // Each round saves the trigger limits through the native module.
+      storageWrites: native.storageSet!.mock.calls.length,
+    };
+    expect(counts.events).toBeLessThanOrEqual(5);
+    expect(counts.fired).toBeLessThanOrEqual(5);
+    expect(counts.storageWrites).toBeLessThanOrEqual(10);
+    // A marker event that fires another trigger still does.
+    expect(counts.events).toBeGreaterThanOrEqual(2);
+  });
+});
+
 describe("the app's lifecycle", () => {
   it("going to the background reports the session and flushes", async () => {
     const { native } = installFakeNative();
