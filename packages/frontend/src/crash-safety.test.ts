@@ -303,6 +303,33 @@ describe("the public API before init(), after shutdown(), twice and with garbage
     expect(exceptions(await exported())).toEqual(["after the interleaving"]);
   });
 
+  it("shutdown() not awaited, then init(): the old client does not switch the new client's recorder off (js-r4)", async () => {
+    // The real rrweb: its `recording` flag belongs to the module, not to one `record()` call.
+    document.body.innerHTML = "<p>before</p>";
+    init({ ...CS, ...options({ sessionRecording: true }) });
+    const first = getClient() as any;
+    await vi.waitFor(() => expect(first.replay.recorder.isRecording()).toBe(true));
+    // The old client's last flush waits on the network while the app starts the next client.
+    let sent!: () => void;
+    first.flush = () => new Promise<void>((resolve) => { sent = resolve; });
+    const stopped = shutdown();
+    init({ ...CS, ...options({ sessionRecording: true }) });
+    const second = getClient() as any;
+    expect(second).not.toBe(first);
+    await vi.waitFor(() => expect(second.replay.recorder.isRecording()).toBe(true));
+    sent();
+    await stopped;
+
+    const recorder = second.replay.recorder as SessionRecorder;
+    // What every segment rotation, exception clip and return to a visible tab does.
+    expect(() => recorder.startFresh()).not.toThrow();
+    expect(recorder.getClipEvents().slice(0, 2).map((event) => event.type)).toEqual([4, 2]);
+    document.querySelector("p")!.textContent = "after the old client stopped";
+    await vi.waitFor(() =>
+      expect(JSON.stringify(recorder.getClipEvents())).toContain("after the old client stopped"));
+    document.body.replaceChildren();
+  });
+
   it("throws nothing for arguments it cannot use, and keeps working", async () => {
     init({ ...CS, ...options() });
     const circular: any = { name: "loop" };

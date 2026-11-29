@@ -245,6 +245,10 @@ Fixes:
   is empty when a snapshot is taken (the user cleared it, or script did) was recorded with the rendered value in
   clear, with `maskAllInputs` on, and a password field always. rrweb writes `*` only for a field that holds
   something. An empty masked field is now recorded empty, in snapshots and in fields added later.
+- `shutdown()` followed by `init()` without awaiting it no longer leaves the new client without replay. The old
+  client stopped rrweb only after its last flush, which switched off the recorder the new client had started in the
+  meantime: no segment rotated and no clip could be taken until the page was reloaded. rrweb is now stopped before
+  `shutdown()` first waits.
 
 ### React Native (`@tracewayapp/react-native`): OpenTelemetry from JavaScript, session replay from the native SDKs
 

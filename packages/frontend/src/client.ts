@@ -1258,11 +1258,14 @@ export class TracewayFrontendClient {
       for (const step of steps) guarded("shutdown", step);
     };
     // Released before anything is awaited: a client started while this one is still flushing installs its own,
-    // and undoing them afterwards would take that client's `traceparent` propagation away.
+    // and undoing them afterwards would take that client's `traceparent` propagation away. The same for rrweb,
+    // whose "recording" flag belongs to its module: stopped later, it would switch the next client's recorder off.
+    // Closing the session has handed over the last segment by then.
     stop([
       () => this.stopSequenceActions?.(),
       () => this.opamp?.stop(),
       () => this.sessions.close(),
+      () => this.replay.stop(),
       () => this.deregisterInstrumentations?.(),
       () => this.restoreGlobals?.(),
       () => window.removeEventListener("resize", forgetViewport),
@@ -1275,7 +1278,6 @@ export class TracewayFrontendClient {
       () => this.metrics.stop(),
       () => this.persistence.stop(),
       () => this.tracewayPersistence?.stop(),
-      () => this.replay.stop(),
       () => this.sessions.stop(),
     ]);
     await Promise.all([
