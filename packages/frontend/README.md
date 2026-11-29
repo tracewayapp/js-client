@@ -326,7 +326,8 @@ Input values follow `maskAllInputs` (on by default; set it in `collection.replay
 the value of every `textarea`, `select` and `input` that holds one is recorded as `*`: text, e-mail, number, date and
 the other typed fields, passwords, hidden inputs (tokens, state the page posts back) and the name of a chosen file.
 Buttons keep their labels and checkboxes and radio buttons their checked state. With it off, only passwords are
-masked. Set to `true`
+masked. A masked field that is empty is recorded empty: not with the `value` attribute or textarea text the page
+rendered it with. Set to `true`
 in `collection.replay`, it is a floor: a remote rule with `maskAllInputs: false` leaves inputs masked. Left out of
 `collection`, it is on by default and a rule can switch it off; set to `false`, a rule can switch it on. A field that
 must stay hidden whatever the settings say belongs inside `traceway-mask` or `traceway-blank`.
@@ -738,7 +739,8 @@ Logs, spans and metrics go to Traceway as OTLP JSON, gzipped (`Content-Encoding:
 `CompressionStream` (Chrome 80, Firefox 113, Safari 16.4): a batch is then a fifth to a twentieth of its size. A
 batch under 1 KB, one sent while the page is hidden or closing, and everything sent to another provider's endpoint
 (`telemetry`) go uncompressed. A batch the server refuses (a 4xx other than 408 and 429) is dropped; one that fails
-otherwise is retried and then kept for the next page.
+otherwise is retried and then kept for the next page. No upload waits without end: a request for logs, spans or
+metrics that is not answered within 10 seconds, and a replay upload not answered within 30, counts as failed.
 
 Buffered telemetry shares one byte/age budget across pages. IndexedDB stores it per session, with a bounded
 sessionStorage navigation checkpoint because unload-time asynchronous writes can be abandoned. Replay segments
