@@ -272,6 +272,9 @@ Fixes:
 - **Sessions** follow the mobile SDKs: one per run of the app, continued after a restart or a return from the
   background within 15 minutes (`sessionTimeoutMs`), an hour at the longest. A session an earlier run left open is
   ended at its last activity.
+- **Metrics**, with the mobile SDKs' names: `app.session`, `app.user` and `app.user.affected` (`crash`,
+  `failed_request`; once a day per installation), `app.crash` (a fatal JavaScript error in a release build),
+  `app.request.duration`, `app.request.failed` and `app.request.bytes` by host, and the app's `metric()`/`count()`.
 - **Taps** reported by the native touch tracker are `browser.user_action.click` records with the mobile attributes
   (`app.widget.*`, `app.screen.coordinate.*`).
 - **Requests** are traced from `XMLHttpRequest`, which React Native's `fetch` is built on, so each request is one
@@ -286,6 +289,9 @@ Fixes:
   `DEFAULT_IGNORE_PATTERNS`. Ignored with one warning: `debounceMs`, `retryDelayMs`, `eventsWindowMs`,
   `eventsMaxCount`, `captureDeviceInfo`. Removed: `collectSyncDeviceInfo`, `DISTRIBUTED_TRACE_HEADER`,
   `getActiveDistributedTraceId`.
+- **Expo config plugin**: `"plugins": ["@tracewayapp/react-native"]` builds pods as dynamic frameworks (React
+  Native links the iOS SDK's Swift package only then) and leaves the OSGi metadata file out of the Android app that
+  the SDK's OpenTelemetry jars and React Native's `jspecify` both carry. An app without Expo sets both by hand.
 - **Requirements**: React Native 0.76 or later; the app has to be rebuilt (`pod install`; a development build for
   Expo). Remote collection settings need a Traceway server that serves them to React Native projects.
 - `@tracewayapp/opamp`: the wire codec no longer needs `TextEncoder`/`TextDecoder` (Hermes got `TextDecoder` late);

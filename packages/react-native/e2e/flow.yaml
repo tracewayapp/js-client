@@ -1,7 +1,9 @@
 # The journey of the end-to-end run, for Maestro (https://maestro.mobile.dev), the same on Android and iOS:
 # home → catalog → a product → checkout (typing, a switch, a dialog, a failed payment, a handled error) →
-# diagnostics → background. Elements are found by the demo app's testIDs. After each screen settles a screenshot
-# of the device is saved under the name `render-replay.mjs` gives the replay's picture of the same moment.
+# diagnostics (breadcrumbs, a request, an unhandled rejection, a render error) → background → foreground.
+# Elements are found by the demo app's testIDs. After each screen settles a screenshot of the device is saved
+# under the name `render-replay.mjs` gives the replay's picture of the same moment. `flow-crash.yaml` goes on
+# from here in the same session.
 appId: com.tracewayapp.rndemo
 ---
 - launchApp:
@@ -41,7 +43,9 @@ appId: com.tracewayapp.rndemo
 - tapOn:
     id: "card-input"
 - inputText: "4111111111111111"
-- hideKeyboard
+# The number pad has no key that dismisses it; a tap beside the fields does (keyboardShouldPersistTaps).
+- tapOn:
+    id: "screen-title"
 - tapOn:
     id: "gift-switch"
 - waitForAnimationToEnd
@@ -85,12 +89,35 @@ appId: com.tracewayapp.rndemo
     visible: "GET /status/200 answered 200"
     timeout: 20000
 - tapOn:
+    id: "diag-rejection"
+- assertVisible: "promise rejected with no handler"
+- scrollUntilVisible:
+    element:
+      id: "diag-render"
+    direction: DOWN
+- tapOn:
+    id: "diag-render"
+- scrollUntilVisible:
+    element:
+      id: "boundary-fallback"
+    direction: DOWN
+- scrollUntilVisible:
+    element:
+      id: "diag-flush"
+    direction: UP
+- tapOn:
     id: "diag-flush"
 - extendedWaitUntil:
     visible: "flushed"
     timeout: 20000
 
-# One more streamed segment, then the background: the session uploads what it has.
+# One more streamed segment, then the background: the session uploads what it has. Coming back within the
+# session timeout goes on with the same session.
 - waitForAnimationToEnd:
     timeout: 12000
 - pressKey: Home
+- waitForAnimationToEnd:
+    timeout: 6000
+- launchApp:
+    stopApp: false
+- assertVisible: "Handled exception"

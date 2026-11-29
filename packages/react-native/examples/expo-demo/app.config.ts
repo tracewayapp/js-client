@@ -28,11 +28,10 @@ const config: ExpoConfig = {
         // A Traceway server of your own on plain HTTP (a workstation, the end-to-end run): release builds refuse
         // cleartext unless told otherwise. An app that only talks to Traceway Cloud needs neither setting.
         android: { usesCleartextTraffic: env.TRACEWAY_ALLOW_HTTP === "1" },
-        // The Traceway iOS SDK is a Swift package the SDK's pod depends on, which React Native links only when
-        // pods are built as dynamic frameworks (see ios/README.md of @tracewayapp/react-native).
-        ios: { useFrameworks: "dynamic" },
       },
     ],
+    // The SDK's own plugin: dynamic frameworks on iOS, one duplicate metadata file left out on Android.
+    "@tracewayapp/react-native",
     "./plugins/with-local-traceway",
   ],
   extra: {

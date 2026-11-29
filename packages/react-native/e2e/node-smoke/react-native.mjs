@@ -71,7 +71,7 @@ function frame(texts, at) {
   ];
 }
 
-const SCREENS = ["Traceway Shop", "Browse the catalog", "Catalog", "Product 1", "Checkout", "Confirm payment"];
+const SCREENS = ["Traceway Shop", "Browse the catalog", "Catalog", "Product 1", "Buy now", "Checkout", "Card number", "Confirm payment"];
 
 function upload(segment) {
   if (!recorder) return Promise.resolve(false);

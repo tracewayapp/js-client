@@ -88,9 +88,15 @@ cd ios && USE_FRAMEWORKS=dynamic pod install
 ```
 
 - **React Native 0.76 or later**, new architecture or old. The native module is found by autolinking; there is nothing to add to `MainApplication` or `AppDelegate`.
-- **Android**: the module depends on `com.tracewayapp:traceway` 2.1.0 from Maven Central. `minSdk` as React Native itself (24).
+- **Android**: the module depends on `com.tracewayapp:traceway` 2.1.0 from Maven Central. `minSdk` as React Native itself (24). The SDK's OpenTelemetry jars and `jspecify`, which React Native brings, carry the same OSGi metadata file, and the Android Gradle plugin refuses to package two: leave it out in `android/app/build.gradle`:
+
+  ```groovy
+  android {
+      packaging { resources { excludes += "META-INF/versions/9/OSGI-INF/MANIFEST.MF" } }
+  }
+  ```
 - **iOS**: the module's pod depends on the [Traceway iOS SDK](https://github.com/tracewayapp/traceway-ios) 2.1.0, a Swift package, which `pod install` adds to the Pods project. React Native links a Swift package only when pods are built as dynamic frameworks, so install them with `USE_FRAMEWORKS=dynamic pod install`. Xcode 26.4 or later, which the iOS SDK needs; iOS 15.1, as React Native itself. Details in [`ios/README.md`](ios/README.md).
-- **Expo**: use a [development build](https://docs.expo.dev/develop/development-builds/introduction/) (`npx expo run:android`, `npx expo run:ios`, or EAS Build), with `["expo-build-properties", { "ios": { "useFrameworks": "dynamic" } }]` in the app's plugins. Expo Go cannot load native modules, so there the screen is not recorded.
+- **Expo**: add the package's config plugin, `"plugins": ["@tracewayapp/react-native"]` in `app.json`, which applies both settings above (dynamic frameworks on iOS, the excluded file on Android), and use a [development build](https://docs.expo.dev/develop/development-builds/introduction/) (`npx expo run:android`, `npx expo run:ios`, or EAS Build). Expo Go cannot load native modules, so there the screen is not recorded.
 
 ## Quick Start
 
@@ -132,7 +138,7 @@ recordNavigation("/orders/42", "push", "/orders", "/orders/:id");
 | Taps | the native touch tracker: where, and which view (its `testID`, text, label) | kept; uploaded with the next exception |
 | Custom | `track`, `recordAction` | kept; uploaded with the next exception |
 | Sessions | start, end and updates, with the app's attributes | sent at once |
-| Metrics | `app.session`, `app.request.duration`, `app.request.failed`, `app.request.bytes` by host, your own `metric()` and `count()` | uploaded every 5 minutes and when the app goes to the background |
+| Metrics | `app.session`, `app.user` and `app.user.affected` (counted once a day per installation, no id is sent), `app.crash` (a fatal JavaScript error in a release build), `app.request.duration`, `app.request.failed`, `app.request.bytes` by host, your own `metric()` and `count()` | uploaded every 5 minutes and when the app goes to the background |
 | Session replay | the native wireframe recorder | the last 30 seconds are uploaded as the clip of an exception |
 
 "Kept on the device" is the buffer mode of the browser SDK: the last 10 minutes (2 MB at most) stay in memory and are uploaded when a trigger fires, by default an exception. `recordAllSessions: true` streams the breadcrumbs and the replay of every session instead. A project's **Data Collection** rules change any of this per group of clients, without a release.
@@ -370,7 +376,7 @@ Limits worth knowing:
 
 - Telemetry waiting to be sent is kept in memory. What is queued when the app is killed is lost; a failed upload is retried after 5, 30 and 120 seconds while the app runs.
 - A React Native app must not also start the native Traceway Android or iOS SDK with `screenCapture` on: one recorder runs per process, and the first to start keeps the screen.
-- Native crashes (a crash outside JavaScript) are not reported by this package.
+- Native crashes (a crash outside JavaScript) are not reported by this package, and it has none of the native SDKs' app vitals: app start, time to display, slow and frozen frames, hangs, memory.
 - An app built with React Native's legacy-module interop compiled out has no native module, and so no replay.
 - Remote collection settings need a Traceway server that serves them to React Native projects; against an older server the SDK logs one line with `debug` and runs on its local settings.
 

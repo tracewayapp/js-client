@@ -425,7 +425,9 @@ at import time.
   after 5/30/120 s, 50 requests kept in memory. There is no outbox on disk.
 - `otel/binary-fetch.ts`: the OpAMP exchange over `XMLHttpRequest` with `responseType = "arraybuffer"`, because
   `Response.arrayBuffer()` is not there on every React Native version.
-- `metrics/metrics-recorder.ts`: `core`'s `MetricAggregator` and `encodeMetrics` with the mobile metric names.
+- `metrics/metrics-recorder.ts`: `core`'s `MetricAggregator` and `encodeMetrics` with the mobile metric names
+  (`app.session`, `app.user`, `app.user.affected{issue}`, `app.crash`, `app.request.*`). Users are counted like
+  Android's `MetricsRecorder.user`: once per UTC day from a record in the native store, sampled by installation.
 - `storage.ts`: the instance id, the cached settings, the session, trigger progress and captures live in the native
   module's key-value store (SharedPreferences, UserDefaults), read synchronously once per key; in memory without the
   module.

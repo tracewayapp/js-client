@@ -469,6 +469,14 @@ export class TracewayReactNativeClient {
       send: (body) => this.metricsSender.send(body),
       scope: { name: SCOPE_NAME, version: SDK_VERSION },
       dimensions: options.metricDimensions,
+      // Users are counted once a day, which only a store that outlives the run can know.
+      storage: this.native
+        ? {
+            get: () => this.store.get(`traceway:metrics:user:${token}`),
+            set: (value) => this.store.set(`traceway:metrics:user:${token}`, value),
+          }
+        : undefined,
+      installationId: () => this.instanceId,
     });
     this.control.onChange(() => this.applySettings());
     if (options.remoteConfig !== false) this.applyCachedConfig();
@@ -555,6 +563,9 @@ export class TracewayReactNativeClient {
       installErrorHandler({
         onError: (error, fatal) => {
           this.fatal = fatal;
+          // In development the red box shows and the app lives on: no crash to count.
+          if (fatal && (globalThis as { __DEV__?: boolean }).__DEV__ !== true)
+            this.metrics.crash();
           try {
             this.captureException(error, fatal ? { "exception.fatal": "true" } : undefined);
           } finally {

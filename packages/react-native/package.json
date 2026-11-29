@@ -12,13 +12,15 @@
       "import": "./dist/index.mjs",
       "require": "./dist/index.js"
     },
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./app.plugin.js": "./app.plugin.js"
   },
   "files": [
     "dist",
     "android",
     "ios",
     "TracewayReactNative.podspec",
+    "app.plugin.js",
     "!android/build",
     "!android/.gradle",
     "!android/src/test",

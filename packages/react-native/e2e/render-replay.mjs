@@ -26,7 +26,7 @@ const MOMENTS = [
   { name: "01-home", text: "Browse the catalog" },
   { name: "02-catalog", text: "Product 1" },
   { name: "03-product", text: "Buy now" },
-  { name: "04-checkout", text: "Card number" },
+  { name: "04-checkout", text: "Send as a gift" },
   { name: "05-confirm", text: "Confirm payment" },
   { name: "06-failed", text: "Payment failed" },
   { name: "07-diagnostics", text: "Handled exception" },
@@ -42,7 +42,13 @@ if (!Array.isArray(events) || events.length < 2) {
 const { frames } = play(events);
 const first = events[0].timestamp;
 const moments = MOMENTS.map((moment) => {
-  const frame = frames.find((f) => f.texts.some((text) => text.includes(moment.text)));
+  // The last frame of the first stretch in which the text is on screen: the screen as it settled.
+  let frame = null;
+  for (const candidate of frames) {
+    const shown = candidate.texts.some((text) => text.toLowerCase().includes(moment.text.toLowerCase()));
+    if (shown) frame = candidate;
+    else if (frame) break;
+  }
   return frame ? { ...moment, offsetMs: frame.timestamp - first + SETTLE_MS } : { ...moment, offsetMs: null };
 });
 const meta = events.find((event) => event.type === 4)?.data ?? { width: 360, height: 780 };

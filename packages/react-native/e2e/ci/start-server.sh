@@ -38,6 +38,14 @@ created=$(curl -fs -X POST "http://127.0.0.1:$PORT/api/projects?projectId=$any" 
   -d "{\"name\":\"$PROJECT\",\"framework\":\"react-native\"}")
 token=$(node -e 'console.log(JSON.parse(process.argv[1]).token)' "$created")
 
+# A rule for every client of the project: stream the replay and the breadcrumbs. The app is then built without
+# recordAllSessions, so that it streams is the server's doing, over OpAMP. A server that has no remote settings
+# for React Native projects refuses the rule, and the app is built to stream by itself.
+rule=$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/api/sdk-config/rules?projectId=$(node -e 'console.log(JSON.parse(process.argv[1]).id)' "$created")" \
+  -H "Authorization: Bearer $jwt" -H 'Content-Type: application/json' \
+  -d '{"name":"End-to-end: stream everything","enabled":true,"conditions":{},"settings":{"schemaVersion":1,"replay":{"mode":"stream","sessionSampleRate":1},"signals":{"navigation":{"mode":"stream","sampleRate":1},"userActions":{"mode":"stream","sampleRate":1},"console":{"mode":"stream","sampleRate":1,"minSeverity":"info"},"network":{"mode":"stream","sampleRate":1},"custom":{"mode":"stream","sampleRate":1}}}}')
+echo "rule: HTTP $rule"
+
 nohup node "$HERE/../fixture-server.mjs" "$FIXTURE_PORT" "$OUT/fixture.jsonl" > "$OUT/fixture.log" 2>&1 &
 echo $! > "$OUT/fixture.pid"
 
@@ -48,5 +56,6 @@ export FIXTURE_PORT=$FIXTURE_PORT
 export TRACEWAY_TOKEN=$token
 export TRACEWAY_PROJECT="$PROJECT"
 export E2E_RUN=run-$(date +%s)-$RANDOM
+export E2E_RULE=$([ "$rule" = 201 ] && echo 1 || echo 0)
 ENV
 echo "server on :$PORT, fixture on :$FIXTURE_PORT, project \"$PROJECT\""

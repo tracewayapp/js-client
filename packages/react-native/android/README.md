@@ -33,6 +33,18 @@ Not recorded: gradients (`experimental_backgroundImage`), `boxShadow`, `outline`
 
 `testID="traceway-mask"` and `testID="traceway-blank"` work too, on the view that carries them: React Native sets a view's `testID` as its Android tag, which the SDK reads (`BaseViewManager.setTestId`, the same from 0.76 to 0.88). Use them on a `<Text>`, an `<Image>` or a `<TextInput>`. On a `<View>` that wraps other components they are not enough on the new architecture: a view with only a `testID` is created, but its children are mounted beside it, not inside it (view flattening), so the mask would not cover them. A `nativeID` makes React Native keep the children inside (as do `collapsable={false}`, `overflow: 'hidden'` and a few other props), which is why it is the marker for containers.
 
+## One file the app has to leave out
+
+The SDK's OpenTelemetry jars (`opentelemetry-exporter-common`) and `org.jspecify:jspecify`, which React Native's own dependencies bring, both carry `META-INF/versions/9/OSGI-INF/MANIFEST.MF`, and the Android Gradle plugin refuses to package two files of one path (`:app:mergeReleaseJavaResource`: "2 files found with path …"). It is OSGi metadata no Android app reads. A library cannot leave it out for the app, so the app does, in `android/app/build.gradle`:
+
+```groovy
+android {
+    packaging { resources { excludes += "META-INF/versions/9/OSGI-INF/MANIFEST.MF" } }
+}
+```
+
+An Expo app gets this from the package's config plugin (`"plugins": ["@tracewayapp/react-native"]`), which writes `android.packagingOptions.excludes` to `gradle.properties`.
+
 ## Building against an SDK checkout
 
 `android/build.gradle` depends on `com.tracewayapp:traceway:2.1.0`. To build with a checkout of `traceway-android` instead (a version that is not on Maven Central yet, or to change both at once), add one line to the app's `android/settings.gradle`, after its `pluginManagement { ... }` block:

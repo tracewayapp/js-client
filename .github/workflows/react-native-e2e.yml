@@ -146,9 +146,10 @@ jobs:
         env:
           TRACEWAY_ANDROID_DIR: ${{ github.workspace }}/traceway-android
           TRACEWAY_ALLOW_HTTP: '1'
-          TRACEWAY_RECORD_ALL: '1'
         run: |
           source "$RUNNER_TEMP/e2e/env.sh"
+          # With the server's rule the app streams because the server says so; without one it streams by itself.
+          if [ "$E2E_RULE" != 1 ]; then export TRACEWAY_RECORD_ALL=1; fi
           export TRACEWAY_URL="http://10.0.2.2:$TRACEWAY_PORT" TRACEWAY_DEMO_FIXTURE_URL="http://10.0.2.2:$FIXTURE_PORT" TRACEWAY_E2E_RUN="$E2E_RUN"
           npx expo prebuild --platform android --no-install
           cd android
@@ -229,11 +230,11 @@ jobs:
         working-directory: ${{ runner.temp }}/app
         env:
           TRACEWAY_ALLOW_HTTP: '1'
-          TRACEWAY_RECORD_ALL: '1'
           # The traceway-ios Swift package the pod depends on, at the ref under test (read by pod install).
           TRACEWAY_IOS_REF: ${{ needs.packages.outputs.ios_ref }}
         run: |
           source "$RUNNER_TEMP/e2e/env.sh"
+          if [ "$E2E_RULE" != 1 ]; then export TRACEWAY_RECORD_ALL=1; fi
           export TRACEWAY_URL="http://127.0.0.1:$TRACEWAY_PORT" TRACEWAY_DEMO_FIXTURE_URL="http://127.0.0.1:$FIXTURE_PORT" TRACEWAY_E2E_RUN="$E2E_RUN"
           npx expo prebuild --platform ios
           workspace=$(ls -d ios/*.xcworkspace | head -1)

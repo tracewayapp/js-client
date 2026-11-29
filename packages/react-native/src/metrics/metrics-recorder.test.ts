@@ -4,7 +4,9 @@ import { MetricsRecorder } from "./metrics-recorder.js";
 
 const SESSION = "0a1b2c3d-0000-4000-8000-000000000001";
 
-function recorder(options: { sampleRate?: number; session?: string | null } = {}) {
+function recorder(
+  options: { sampleRate?: number; session?: string | null; stored?: { value: string | null }; day?: { now: number } } = {},
+) {
   const settings = defaultSettings();
   settings.metrics.sampleRate = options.sampleRate ?? 1;
   const control = new ControlState(settings, ceilingsFrom());
@@ -21,7 +23,11 @@ function recorder(options: { sampleRate?: number; session?: string | null } = {}
     }),
     send: async (body) => void bodies.push(JSON.parse(body)),
     scope: { name: "@tracewayapp/react-native", version: "2.1.0" },
-    now: () => 1_795_000_000_000,
+    now: () => options.day?.now ?? 1_795_000_000_000,
+    storage: options.stored
+      ? { get: () => options.stored!.value, set: (value) => (options.stored!.value = value) }
+      : undefined,
+    installationId: () => "01a226c9-ad11-77a4-b9aa-dcf98eb34dc6",
   });
   metrics.start();
   const names = (body: Record<string, any>) =>
@@ -51,6 +57,57 @@ describe("MetricsRecorder", () => {
     expect(names(bodies[0]!)).toEqual(["app.session"]);
     const point = bodies[0]!.resourceMetrics[0].scopeMetrics[0].metrics[0].sum.dataPoints[0];
     expect(Number(point.asDouble ?? point.asInt)).toBe(1);
+    metrics.stop();
+  });
+
+  it("counts a user once a day, and once a day for each thing that went wrong for them", async () => {
+    const stored = { value: null as string | null };
+    const day = { now: 1_795_000_000_000 };
+    const first = recorder({ stored, day });
+    const sum = (body: Record<string, any>, name: string, issue?: string) =>
+      body.resourceMetrics[0].scopeMetrics[0].metrics
+        .filter((m: { name: string }) => m.name === name)
+        .flatMap((m: any) => m.sum.dataPoints)
+        .filter((p: any) => !issue || p.attributes.some((a: any) => a.key === "issue" && a.value.stringValue === issue))
+        .reduce((total: number, p: any) => total + Number(p.asDouble ?? p.asInt), 0);
+    first.metrics.sessionStarted(SESSION);
+    first.metrics.crash();
+    first.metrics.crash();
+    first.metrics.onRequest(span({ "server.address": "api.example.com", "error.type": "timeout" }));
+    first.metrics.flush();
+    await first.metrics.settled();
+    expect(sum(first.bodies[0]!, "app.user")).toBe(1);
+    expect(sum(first.bodies[0]!, "app.crash")).toBe(2);
+    expect(sum(first.bodies[0]!, "app.user.affected", "crash")).toBe(1);
+    expect(sum(first.bodies[0]!, "app.user.affected", "failed_request")).toBe(1);
+    first.metrics.stop();
+
+    // The app is started again the same day: the user was counted, a new session is.
+    const again = recorder({ stored, day });
+    again.metrics.sessionStarted("0a1b2c3d-0000-4000-8000-000000000009");
+    again.metrics.crash();
+    again.metrics.flush();
+    await again.metrics.settled();
+    expect(again.names(again.bodies[0]!).sort()).toEqual(["app.crash", "app.session"]);
+    again.metrics.stop();
+
+    // The next day counts them again.
+    day.now += 86_400_000;
+    const tomorrow = recorder({ stored, day });
+    tomorrow.metrics.sessionStarted("0a1b2c3d-0000-4000-8000-00000000000a");
+    tomorrow.metrics.flush();
+    await tomorrow.metrics.settled();
+    expect(sum(tomorrow.bodies[0]!, "app.user")).toBe(1);
+    tomorrow.metrics.stop();
+  });
+
+  it("counts no user without a store that outlives the run", async () => {
+    const { metrics, bodies, names } = recorder();
+    metrics.sessionStarted(SESSION);
+    metrics.crash();
+    metrics.flush();
+    await metrics.settled();
+    expect(names(bodies[0]!).sort()).toEqual(["app.crash", "app.session"]);
     metrics.stop();
   });
 

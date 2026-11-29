@@ -33,6 +33,7 @@ const MAX_CUSTOM_DIMENSIONS = 2;
 const MAX_DIMENSION_LENGTH = 64;
 const MIN_FLUSH_SECONDS = 30;
 const OVERFLOW_VALUE = "other";
+const DAY_MS = 86_400_000;
 const CUSTOM_NAME = /^[a-z][a-z0-9_.]{0,62}$/;
 const RESERVED_PREFIX = /^(browser|app|traceway|custom)\./;
 const GLOBAL_DIMENSION_KEY = /^[a-z][a-z0-9_]{0,31}$/;
@@ -45,14 +46,26 @@ export interface MetricsRecorderDeps {
   send(body: string): Promise<unknown>;
   scope: { name: string; version: string };
   dimensions?: Record<string, string>;
+  /**
+   * Where the day's user record is kept, when it outlives the run of the app. Without it no user is counted:
+   * every start would count the user again.
+   */
+  storage?: { get(): string | null; set(value: string): void };
+  /** The installation's id, for sampling users; it never leaves in a metrics payload. */
+  installationId?: () => string;
   now?: () => number;
 }
 
+/** What went wrong for a user, as `app.user.affected{issue}` names it. */
+export type UserIssue = "crash" | "failed_request";
+
 /**
- * The device's aggregates, with the metric names of the Android and iOS SDKs: sessions (`app.session`), requests by
- * host (`app.request.duration`, `app.request.failed`, `app.request.bytes`) and the app's own `metric()` and
- * `count()`. They are uploaded every `metrics.flushSeconds`, when the app goes to the background and when a
- * session ends, whatever the mode of the events they were measured from. Sampled per session.
+ * The device's aggregates, with the metric names of the Android and iOS SDKs: sessions (`app.session`), users and
+ * the users something went wrong for (`app.user`, `app.user.affected`), fatal JavaScript errors (`app.crash`),
+ * requests by host (`app.request.duration`, `app.request.failed`, `app.request.bytes`) and the app's own
+ * `metric()` and `count()`. They are uploaded every `metrics.flushSeconds`, when the app goes to the background
+ * and when a session ends, whatever the mode of the events they were measured from. Sampled per session; users
+ * are sampled per installation.
  */
 export class MetricsRecorder {
   private readonly aggregator: MetricAggregator;
@@ -63,6 +76,7 @@ export class MetricsRecorder {
   private running = false;
   private batchRate = 0;
   private countedSession: string | null = null;
+  private userDay: { day: number; seen: string[] } | null = null;
   private uploads: Promise<unknown> = Promise.resolve();
 
   constructor(private readonly deps: MetricsRecorderDeps) {
@@ -98,8 +112,46 @@ export class MetricsRecorder {
     if (this.running) this.schedule();
   }
 
+  /**
+   * Counts the installation once per UTC day, and once per day for each thing that went wrong for it, so "users
+   * affected" is a ratio of two counters and no id leaves the device.
+   */
+  private user(issue?: UserIssue): void {
+    const settings = this.deps.control.metrics();
+    const storage = this.deps.storage;
+    const installation = this.deps.installationId?.();
+    if (!settings || !storage || !installation) return;
+    if (unitHash(installation) >= settings.sampleRate) return;
+    const day = Math.floor(this.now() / DAY_MS);
+    const wanted = issue ? ["user", issue] : ["user"];
+    if (this.userDay?.day === day && wanted.every((name) => this.userDay!.seen.includes(name)))
+      return;
+    let seen: string[] = [];
+    try {
+      const record = JSON.parse(storage.get() ?? "null") as { d?: unknown; i?: unknown } | null;
+      if (record && record.d === day && Array.isArray(record.i)) seen = record.i.map(String);
+    } catch {
+      // A record this SDK cannot read starts the day again.
+    }
+    const added = wanted.filter((name) => !seen.includes(name));
+    seen = [...seen, ...added];
+    if (added.length > 0) storage.set(JSON.stringify({ d: day, i: seen }));
+    this.userDay = { day, seen };
+    for (const name of added) {
+      if (name === "user") this.aggregator.count("app.user");
+      else this.aggregator.count("app.user.affected", 1, { issue: name });
+    }
+  }
+
+  /** A fatal JavaScript error: in a release build React Native ends the app after it. */
+  crash(): void {
+    guarded("metrics", () => this.user("crash"));
+    if (this.active()) this.aggregator.count("app.crash");
+  }
+
   /** Counts the session once; a session resumed from an earlier run was counted by that run. */
   sessionStarted(id: string, resumed = false): void {
+    guarded("metrics", () => this.user());
     if (this.countedSession === id) return;
     this.countedSession = id;
     if (resumed || !this.active(id)) return;
@@ -128,6 +180,7 @@ export class MetricsRecorder {
       "ms",
     );
     this.aggregator.ratio("app.request.failed", failed ? 1 : 0, 1, dims);
+    if (failed) guarded("metrics", () => this.user("failed_request"));
     const bytes = span.attributes["http.response.body.size"];
     if (typeof bytes === "number" && bytes >= 0)
       this.aggregator.observe("app.request.bytes", bytes, dims, "By");
