@@ -4,56 +4,8 @@
 
 All ten workspace packages move to 2.1.0 together, as the repo releases them: the browser packages (`core`,
 `opamp`, `frontend`, `react`, `vue`, `svelte`, `jquery`) and `react-native`, `sourcemap-upload` and
-`bundler-plugin`. `@tracewayapp/react-native` is rebuilt in this release: see React Native below.
-
-### React Native (`@tracewayapp/react-native`): OpenTelemetry from JavaScript, session replay from the native SDKs
-
-2.0 and 1.x posted reports to `/api/report` and recorded no screen. 2.1.0 is a new SDK with the same package name.
-
-- **Telemetry is the browser SDK's pipeline.** Exceptions, messages, console and `log()` lines, navigation, taps,
-  `track`/`recordAction` and session events are OTLP log records; requests are OTLP CLIENT spans; aggregates are OTLP
-  metrics. The router, the collection settings (`ControlState`), the trigger engine, captures and the OpAMP client
-  are the ones `@tracewayapp/frontend` runs, built into this package from the same source files, so a rule, trigger
-  or capture means the same on both. `/api/report` is no longer called.
-- **Session replay** comes from the wireframe recorder of the Traceway Android and iOS SDKs 2.1.0, through a native
-  module of this package (`android/`, `ios/`, autolinked): it reads the native views React Native renders to, turns
-  them into rrweb events and uploads them to `/api/recordings` itself. JavaScript tells it the session, the replay
-  settings and when an exception needs its clip (30 seconds by default); `recordAllSessions`, a rule, a trigger or a
-  capture streams the session. Both SDKs are dependencies of the module: `com.tracewayapp:traceway` 2.1.0 from Maven
-  on Android, the traceway-ios Swift package 2.1.0 on iOS. Without the native module (Expo Go) telemetry is sent and
-  the screen is not recorded.
-- **Start API**: `init({ token: "YOUR_TOKEN" })` and `<TracewayProvider token="…" baseUrl="…">`, as in the browser
-  packages. `init("token@https://host/api/report", options)` and the `connectionString` prop still work, deprecated.
-- **New**: `log`, `track`, `metric`, `count`, `setMetricDimension`, `setRoute`, `startInteraction`, `tracer`,
-  `refreshConfig`, `shutdown`, `getInstanceId`, `currentSessionId`; `captureException(error, attributes)` and
-  `captureMessage(message, attributes)`; `recordNavigation(path, action?, from?, route?)`; options `collection`,
-  `remoteConfig`, `sessionRecording`, `recordAllSessions`, `replayImages`, `fps`, `maxBufferFrames`,
-  `sessionTimeoutMs`, `captureUserActions`, `captureMetrics`, `captureUnhandledRejections`,
-  `propagateTraceHeaderCorsUrls`, `environment`, `serviceName`, `attributes`, `errorLimits`.
-- **`<TracewayMask>`** hides what it wraps from the replay (text as `*`, pictures as placeholders; `mode="blank"`
-  records an empty box). It is a `View` with `testID="traceway-mask"` / `"traceway-blank"`, the marker the native
-  recorders read, so the `testID` alone does the same.
-- **Sessions** follow the mobile SDKs: one per run of the app, continued after a restart or a return from the
-  background within 15 minutes (`sessionTimeoutMs`), an hour at the longest. A session an earlier run left open is
-  ended at its last activity.
-- **Taps** reported by the native touch tracker are `browser.user_action.click` records with the mobile attributes
-  (`app.widget.*`, `app.screen.coordinate.*`).
-- **Requests** are traced from `XMLHttpRequest`, which React Native's `fetch` is built on, so each request is one
-  span. `traceparent` goes to the URLs named in `propagateTraceHeaderCorsUrls`; the `traceway-trace-id` header is
-  gone, and `distributedTraceHosts` now names hosts that get `traceparent`.
-- **Unhandled promise rejections** are reported on Hermes (`captureUnhandledRejections`, on by default).
-- **A fatal JavaScript error** in a release build is handed to React Native's handler once its report was sent, or
-  after two seconds; it is reported whatever `ignoreErrors`, `beforeCapture` and the error limits say.
-- **Still working from 1.x**: `captureExceptionWithAttributes`, `setDeviceAttributes` (now `setAttributes`),
-  `recordNavigation(from, to)` (read the 1.x way when its second argument is not a navigation action),
-  `TracewayErrorBoundary`, `useTraceway`, `useTracewayAttributes`, `TracewayAttributes`, `formatStackTrace`,
-  `DEFAULT_IGNORE_PATTERNS`. Ignored with one warning: `debounceMs`, `retryDelayMs`, `eventsWindowMs`,
-  `eventsMaxCount`, `captureDeviceInfo`. Removed: `collectSyncDeviceInfo`, `DISTRIBUTED_TRACE_HEADER`,
-  `getActiveDistributedTraceId`.
-- **Requirements**: React Native 0.76 or later; the app has to be rebuilt (`pod install`; a development build for
-  Expo). Remote collection settings need a Traceway server that serves them to React Native projects.
-- `@tracewayapp/opamp`: the wire codec no longer needs `TextEncoder`/`TextDecoder` (Hermes got `TextDecoder` late);
-  `utf8Encode` and `utf8Decode` are exported.
+`bundler-plugin`. `@tracewayapp/react-native` is rebuilt in this release: see
+[React Native](#react-native-tracewayappreact-native-opentelemetry-from-javascript-session-replay-from-the-native-sdks) below.
 
 ### New start API (`@tracewayapp/frontend`, React, Vue, Svelte, jQuery)
 
@@ -134,8 +86,10 @@ All ten workspace packages move to 2.1.0 together, as the repo releases them: th
 - `ErrorLimits` and `CollectionLimits`, the types of the `errorLimits` and `collectionLimits` options, are exported.
 - The SDK no longer records its own uploads as resource timing entries, which kept a streaming `resourceTiming`
   signal sending a batch a second.
-- The published JavaScript no longer contains comments (the `.d.ts` files keep the documentation); the ESM bundle is
-  45.7 KB gzipped.
+- The published JavaScript no longer contains comments (the `.d.ts` files keep the documentation). The ESM file
+  (`dist/index.mjs`, not minified, without its dependencies) is 50 KB gzipped. What an app ships is larger, because
+  it includes the dependencies: bundled and minified with esbuild, the SDK is about 87 KB gzipped (75 KB with
+  brotli), and rrweb, which loads only when replay is on, another 23 KB.
 
 ### Wrappers
 
@@ -222,8 +176,125 @@ All ten workspace packages move to 2.1.0 together, as the repo releases them: th
   `collection.replay.maskAllInputs: true`. A page that leaves it out of `collection` is unchanged: masked by default,
   and a rule can switch it off.
 
+### What the SDK costs the page (found in the release review, fixed before the release)
+
+Main thread:
+
+- A console line costs bounded work whatever is logged. The serializer listed every key of a logged value before it
+  applied its limit of a thousand values, inside the app's `console.*` call: `console.log` of a 4-million-element
+  `Uint8Array` took about 170 ms in Chrome, of a 1-million-element one about 40 ms. Of an array or a typed array the
+  SDK now reads the first thousand items without listing the rest (0.2 ms). A console line keeps at most 16,384
+  characters, as on Android; strings were not cut at all. A plain object with a very large number of keys still
+  costs what listing its keys costs, which JavaScript cannot avoid.
+- The window's size is read once and again after a resize. It was read with every console line, click and error,
+  and on a phone, and in a frame, reading `window.innerWidth` makes the browser lay the page out first: 300 console
+  lines between style changes forced 300 layouts (4.5 s against 7 ms without the SDK, Chrome with a phone viewport).
+- Buffering, the size of a completed replay segment is added up from its strings instead of writing the segment as
+  JSON to measure it (16 ms on the main thread for a 1.1 MB segment, every 30 seconds).
+- A hidden page no longer gzips every queued replay batch in JavaScript to see whether it fits its last upload (44 ms
+  per 1.1 MB batch, up to 20 of them, on every tab switch while uploads failed): it compresses about 1 MiB of input
+  at most, and never again a batch it found too large.
+- A replay Worker that does not answer within 10 seconds is given up, and the main thread takes its work back; a
+  Worker that died silently left replay uploads and `flush()` waiting for good.
+- `sessionRecordingSegmentDuration` is used within 5,000 to 300,000 ms (30,000 for what is not a number, with one
+  warning): `30`, seconds taken for milliseconds, took a snapshot of the whole page with nearly every change, and
+  `NaN` never ended the first segment. `exportDelayMs` is at least 100 ms: `0` sent every record on its own.
+- A trigger whose `emit` action matches the event it emits ran until the stack overflowed (576 marker events for
+  one). An `emit` now runs at most four deep.
+
+Uploads:
+
+- Logs, spans and metrics go to Traceway gzipped where the browser has `CompressionStream`: a session start is 1 KB
+  instead of 4.8 KB, an error with 150 breadcrumbs 4 KB instead of 106 KB. Bodies under 1 KB, uploads of a hidden
+  or closing page, and everything sent to another provider's endpoint (`telemetry`) stay uncompressed; a body still
+  being compressed when the page is hidden leaves at once, uncompressed. The SDK's OTLP exporters send through a
+  transport of its own for this, with the keepalive rules, timeout and retries of the one it replaces.
+- A batch the server refuses (a 4xx other than 408 and 429) is sent once. It used to be kept and sent a second time
+  by the outbox, for every batch while a token was revoked.
+- `setAttribute` and `setAttributes` with the value an attribute already has send nothing. Every call used to send
+  a session record of about 3 KB and ask for the remote config two seconds later, so a call in a render path did so
+  on every render.
+- One attribute value (an exception's message or stack, action data) keeps at most 65,536 characters, and the text
+  of `captureMessage()` and `log()` 16,384. `captureException` of a value that is not an Error writes it without
+  running its `toJSON` or getters.
+- The outbox of batches that could not be sent keeps at most 8 MiB, the newest; it was limited by count (200) and
+  age only.
+- Remote config: a server that asks for the full state on every poll, or offers a config with a different hash
+  every time, is polled twice at once and then at the heartbeat interval, not as fast as it answers. The app's
+  attributes take at most 56 KiB of a poll, the first ones set: with more, every poll was larger than the 64 KiB
+  the server takes, was answered 413 and sent again at the next interval, and no remote settings ever applied.
+
+Size:
+
+- The browser packages (`core`, `opamp`, `frontend`, `react`, `vue`, `svelte`, `jquery`) declare `"sideEffects":
+  false`: an app that imports the SDK in a module where it ends up unused (a server build, a shared entry point)
+  no longer ships it. With esbuild that was 85 KB gzipped for an unused import, and is now nothing.
+
+Fixes:
+
+- Older browsers. Where `Object.hasOwn` is missing (before Chrome 93, Firefox 92 and Safari 15.4) the SDK no longer
+  wraps `fetch` and `XMLHttpRequest`: the instrumentations failed on every request there and recorded nothing, and
+  a `fetch(request, init)` with a body failed in the app (`Cannot construct a Request with a Request object that
+  has already been used`). Where `Array.prototype.findLast` is missing (before Chrome 97 and Firefox 104) web vitals
+  are not measured: the largest contentful paint of a picture threw a `TypeError` there, which the SDK then reported
+  as an issue of the app.
+- `init()` after the page has loaded (a lazily loaded chunk, late hydration) records the landing page's navigation
+  and its load timing, which feeds the page load metrics. Both were reported to a logger that was not the SDK's
+  yet, and lost.
+
+### React Native (`@tracewayapp/react-native`): OpenTelemetry from JavaScript, session replay from the native SDKs
+
+2.0 and 1.x posted reports to `/api/report` and recorded no screen. 2.1.0 is a new SDK with the same package name.
+
+- **Telemetry is the browser SDK's pipeline.** Exceptions, messages, console and `log()` lines, navigation, taps,
+  `track`/`recordAction` and session events are OTLP log records; requests are OTLP CLIENT spans; aggregates are OTLP
+  metrics. The router, the collection settings (`ControlState`), the trigger engine, captures and the OpAMP client
+  are the ones `@tracewayapp/frontend` runs, built into this package from the same source files, so a rule, trigger
+  or capture means the same on both. `/api/report` is no longer called.
+- **Session replay** comes from the wireframe recorder of the Traceway Android and iOS SDKs 2.1.0, through a native
+  module of this package (`android/`, `ios/`, autolinked): it reads the native views React Native renders to, turns
+  them into rrweb events and uploads them to `/api/recordings` itself. JavaScript tells it the session, the replay
+  settings and when an exception needs its clip (30 seconds by default); `recordAllSessions`, a rule, a trigger or a
+  capture streams the session. Both SDKs are dependencies of the module: `com.tracewayapp:traceway` 2.1.0 from Maven
+  on Android, the traceway-ios Swift package 2.1.0 on iOS. Without the native module (Expo Go) telemetry is sent and
+  the screen is not recorded.
+- **Start API**: `init({ token: "YOUR_TOKEN" })` and `<TracewayProvider token="…" baseUrl="…">`, as in the browser
+  packages. `init("token@https://host/api/report", options)` and the `connectionString` prop still work, deprecated.
+- **New**: `log`, `track`, `metric`, `count`, `setMetricDimension`, `setRoute`, `startInteraction`, `tracer`,
+  `refreshConfig`, `shutdown`, `getInstanceId`, `currentSessionId`; `captureException(error, attributes)` and
+  `captureMessage(message, attributes)`; `recordNavigation(path, action?, from?, route?)`; options `collection`,
+  `remoteConfig`, `sessionRecording`, `recordAllSessions`, `replayImages`, `fps`, `maxBufferFrames`,
+  `sessionTimeoutMs`, `captureUserActions`, `captureMetrics`, `captureUnhandledRejections`,
+  `propagateTraceHeaderCorsUrls`, `environment`, `serviceName`, `attributes`, `errorLimits`.
+- **`<TracewayMask>`** hides what it wraps from the replay (text as `*`, pictures as placeholders; `mode="blank"`
+  records an empty box). It is a `View` with `testID="traceway-mask"` / `"traceway-blank"`, the marker the native
+  recorders read, so the `testID` alone does the same.
+- **Sessions** follow the mobile SDKs: one per run of the app, continued after a restart or a return from the
+  background within 15 minutes (`sessionTimeoutMs`), an hour at the longest. A session an earlier run left open is
+  ended at its last activity.
+- **Taps** reported by the native touch tracker are `browser.user_action.click` records with the mobile attributes
+  (`app.widget.*`, `app.screen.coordinate.*`).
+- **Requests** are traced from `XMLHttpRequest`, which React Native's `fetch` is built on, so each request is one
+  span. `traceparent` goes to the URLs named in `propagateTraceHeaderCorsUrls`; the `traceway-trace-id` header is
+  gone, and `distributedTraceHosts` now names hosts that get `traceparent`.
+- **Unhandled promise rejections** are reported on Hermes (`captureUnhandledRejections`, on by default).
+- **A fatal JavaScript error** in a release build is handed to React Native's handler once its report was sent, or
+  after two seconds; it is reported whatever `ignoreErrors`, `beforeCapture` and the error limits say.
+- **Still working from 1.x**: `captureExceptionWithAttributes`, `setDeviceAttributes` (now `setAttributes`),
+  `recordNavigation(from, to)` (read the 1.x way when its second argument is not a navigation action),
+  `TracewayErrorBoundary`, `useTraceway`, `useTracewayAttributes`, `TracewayAttributes`, `formatStackTrace`,
+  `DEFAULT_IGNORE_PATTERNS`. Ignored with one warning: `debounceMs`, `retryDelayMs`, `eventsWindowMs`,
+  `eventsMaxCount`, `captureDeviceInfo`. Removed: `collectSyncDeviceInfo`, `DISTRIBUTED_TRACE_HEADER`,
+  `getActiveDistributedTraceId`.
+- **Requirements**: React Native 0.76 or later; the app has to be rebuilt (`pod install`; a development build for
+  Expo). Remote collection settings need a Traceway server that serves them to React Native projects.
+- `@tracewayapp/opamp`: the wire codec no longer needs `TextEncoder`/`TextDecoder` (Hermes got `TextDecoder` late);
+  `utf8Encode` and `utf8Decode` are exported.
+
 ### Core (`@tracewayapp/core`)
 
+- `safeJson` and `consoleText` read the first thousand items of an array or a typed array without listing its keys,
+  keep at most 16,384 characters of strings, and leave out a property whose key is longer than 128 characters.
 - `replay.images` in the collection settings (`TracewayImagePolicy`, `IMAGE_POLICIES`), default `"wifi"`.
 - `Ceilings` and `CeilingOptions` take `replayImages` (default `"always"`) and `maskAllInputs` (a floor);
   `clampToCeilings` applies both, and `lowerImagePolicy(a, b)` is new.

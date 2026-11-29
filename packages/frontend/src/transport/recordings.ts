@@ -1,5 +1,5 @@
 import { gzipSync, strToU8 } from "fflate";
-import { offThread } from "../replay/off-thread.js";
+import { gzipStream, offThread } from "../replay/off-thread.js";
 
 export interface RecordingSegment {
   /** The `traceway.exception.id` of the exception this segment is a clip of. */
@@ -14,6 +14,8 @@ export interface RecordingSegment {
 interface Batch {
   segments: string[];
   attempts: number;
+  /** Compressed once for a closing page and found larger than the keepalive budget: not compressed again. */
+  unfit?: boolean;
 }
 
 const MAX_SEGMENTS_PER_REQUEST = 100;
@@ -24,6 +26,11 @@ const MAX_QUEUED_BATCHES = 20;
  * kept for the session's closing event, which must not be the request that is refused.
  */
 const KEEPALIVE_BUDGET_BYTES = 44 * 1024;
+/**
+ * Characters a hidden page compresses at most, in JavaScript and at once, to see what fits that budget. A segment
+ * compresses 5 to 16 times: a batch longer than this cannot fit, and is not compressed to find out.
+ */
+const KEEPALIVE_MAX_INPUT_CHARS = KEEPALIVE_BUDGET_BYTES * 24;
 const RETRY_DELAYS_MS = [5_000, 30_000, 120_000];
 const PERMANENT_FAILURES = new Set([400, 401, 403, 404, 413, 422]);
 
@@ -138,10 +145,18 @@ export class RecordingsTransport {
 
   private drainKeepalive(): void {
     let budget = KEEPALIVE_BUDGET_BYTES;
+    let input = KEEPALIVE_MAX_INPUT_CHARS;
     const remaining: Batch[] = [];
     for (const batch of this.queue) {
+      const chars = batch.segments.reduce((sum, segment) => sum + segment.length, 0);
+      if (batch.unfit || chars > input) {
+        remaining.push(batch);
+        continue;
+      }
+      input -= chars;
       const body = this.encode(batch.segments);
       if (body.byteLength > budget) {
+        batch.unfit = body.byteLength > KEEPALIVE_BUDGET_BYTES;
         remaining.push(batch);
         continue;
       }
@@ -207,10 +222,7 @@ export class RecordingsTransport {
       // Done here instead.
     }
     try {
-      if (typeof CompressionStream === "function")
-        return new Uint8Array(
-          await new Response(new Blob([text]).stream().pipeThrough(new CompressionStream("gzip"))).arrayBuffer(),
-        );
+      return await gzipStream(text);
     } catch {
       // Then in JavaScript.
     }

@@ -4,7 +4,7 @@ import { offThread, resetOffThread } from "./off-thread.js";
 /** A Worker that answers as the SDK's would, or fails. */
 class FakeWorker {
   static instances: FakeWorker[] = [];
-  static reply: (message: any) => object | "fail" = () => ({});
+  static reply: (message: any) => object | "fail" | "silent" = () => ({});
   onmessage: ((event: { data: unknown }) => void) | null = null;
   onerror: (() => void) | null = null;
   terminated = false;
@@ -13,6 +13,7 @@ class FakeWorker {
   }
   postMessage(message: any, transfer: unknown[]): void {
     const answer = FakeWorker.reply(message);
+    if (answer === "silent") return;
     queueMicrotask(() => (answer === "fail" ? this.onerror?.() : this.onmessage?.({ data: { id: message.id, ...answer, transfer } })));
   }
   terminate(): void {
@@ -76,5 +77,27 @@ describe("offThread", () => {
     resetOffThread();
     // No Worker at all (an old browser, a test DOM).
     expect(offThread.pictures()).toBe(false);
+  });
+
+  it("gives the work back when the Worker does not answer within 10 seconds, instead of waiting for good", async () => {
+    stubBrowser();
+    vi.useFakeTimers();
+    try {
+      // A Worker that died without an error event, or that the browser froze.
+      FakeWorker.reply = () => "silent";
+      const gzip = offThread.gzip("{}");
+      let answered = false;
+      void gzip.then(() => (answered = true));
+      await vi.advanceTimersByTimeAsync(9_000);
+      expect(answered).toBe(false);
+      await vi.advanceTimersByTimeAsync(1_000);
+      await expect(gzip).resolves.toBeNull();
+      expect(FakeWorker.instances[0]!.terminated).toBe(true);
+      // For good: the next call does not start or wait for another Worker.
+      await expect(offThread.gzip("{}")).resolves.toBeNull();
+      expect(FakeWorker.instances).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -164,6 +164,11 @@ log("cart synced", "debug", { items: 3 });
 log("payment provider slow", "warn", { provider: "stripe" });
 ```
 
+A console line keeps at most 16,384 characters, and so does the message of `log()` and `captureMessage()`; any
+attribute value (an exception's message or stack, action data) keeps at most 65,536. Of a logged object the SDK
+reads its own data properties only, six levels deep and a thousand values at most, of an array or a typed array the
+first ones.
+
 A `log()` line is handled like a `console.*` line. It belongs to the console signal, so it is kept on the device by
 default and uploaded with an error, the console `minSeverity` applies (default `info`: the `debug` line above is
 dropped), remote rules can stream it or switch it off, and `captureLogs: false` turns it off. On the wire it is an
@@ -234,11 +239,11 @@ both pages are counted.
 | `collection` | SDK defaults | Local signal modes, sampling, triggers, buffer limits, replay, and metric upload interval |
 | `telemetry` | none | Send logs, traces and metrics to another OpenTelemetry provider; errors, replay, captures and remote config stay on Traceway. See [below](#send-telemetry-to-another-opentelemetry-provider). Without a `token` it is the only destination |
 | `transport` | none | Deprecated and ignored, with one warning: the SDK always sends OTLP |
-| `exportDelayMs` | `1000` | Delay between log and span exports (ms) |
+| `exportDelayMs` | `1000` | Delay between log and span exports (ms), at least 100 |
 | `sessions` | `true` | Report session start and end |
 | `sessionRecording` | `true` | Allow rrweb session replay at all |
 | `replayImages` | `"always"` | The most the replay records of pictures (`"off" \| "wifi" \| "always"`, `TracewayImagePolicy`): `replay.images`, local or remote, applies only up to it (`off` < `wifi` < `always`). See [Replay images](#replay-images) |
-| `sessionRecordingSegmentDuration` | `30000` | Replay segment length (ms) |
+| `sessionRecordingSegmentDuration` | `30000` | Replay segment length in milliseconds, from 5000 to 300000. Every segment starts with a snapshot of the whole page; a value outside the range is brought into it, and one that is not a number counts as 30000, with one warning |
 | `recordAllSessions` | `false` | Stream every replay segment and every breadcrumb by default instead of keeping them for error clips |
 | `baselineSampleRate` | `0` | Stable healthy-session breadcrumb/request sample, from 0 to 1; does not stream replay |
 | `collectionLimits` | `{ maxBytes: 52428800, maxEvents: 10000 }` | Shared per-session diagnostic upload ceiling; can only be lowered |
@@ -390,8 +395,12 @@ Where the browser allows it (a Worker with `OffscreenCanvas` and `createImageBit
 in a Worker of the SDK's own, and the page's main thread only hands it each picture. The Worker also gzips the replay
 segments, with the browser's `CompressionStream`. At most 16 copies are made at a time; past that, a picture waits for
 the next snapshot instead of queueing. A page whose Content-Security-Policy does not allow `blob:` workers
-(`worker-src`), or a browser without these, gets the same work on the main thread. A page that is closing compresses
-its last segment at once, on the main thread. rrweb itself records on the main thread as always.
+(`worker-src`), or a browser without these, gets the same work on the main thread. Under such a policy the browser
+reports the Worker it blocked: one `worker-src` violation per page load (a console error, and a report to the
+policy's `report-uri` or `report-to`), at the first picture copy or replay upload; add `worker-src blob:` to the
+policy to let the Worker run. A Worker that does not answer within 10 seconds is given up the same way. A page that
+is closing compresses what fits its last upload at once, on the main thread. rrweb itself records on the main thread
+as always.
 
 The browser has no network type check: `"wifi"` behaves like the mobile SDKs on a metered network. Session events
 carry `traceway.replay.images` (the policy that applies, ceiling included) and `traceway.replay.image_bytes`.
@@ -423,7 +432,7 @@ clearAttributes();
 
 Layering order on each event: `auto-collected defaults < global scope < per-call attributes`. Per-call attributes from `captureException(err, { … })` still win over global keys on collision.
 
-When sessions are enabled and the global scope changes mid-session, the SDK pushes a refresh upsert so the in-flight session row picks up the new attributes immediately rather than waiting for close.
+When sessions are enabled and the global scope changes mid-session, the SDK pushes a refresh upsert so the in-flight session row picks up the new attributes immediately rather than waiting for close: one session record per change, and a remote config poll two seconds after a burst of changes. Setting an attribute to the value it already has changes nothing and sends nothing, so `setAttribute` is safe in code that runs on every render. A value that is different on every call (a counter, a timestamp) sends a record every time: keep those out of the global scope.
 
 The auto-collected defaults are: `url`, `path`, `referrer`, `userAgent`, `language`, `platform`, `viewport`, `screen`, `timezone`. The backend additionally stamps `client.ip` from the request. Exceptions, messages, log lines and actions also carry the screen keys, see [Screens and navigation](#screens-and-navigation).
 
@@ -467,6 +476,15 @@ exception of the interaction and marks it failed, and `end(failed?)` ends it; on
 A request's span ends when its response arrives. The SDK does not read the response body, so cancelling it
 (`response.body.cancel()`, a "stop generating" button on a streamed answer) stops the download as it would without
 the SDK. The app's own `Request` object is not changed: a copy of it carries `traceparent`.
+
+One case where the header changes what a request does: a same-origin request that the server redirects to another
+origin (a download endpoint answering 302 to a storage bucket or a CDN). The browser keeps the request's headers
+across the redirect, and `traceparent` is not a header it sends across origins unasked, so it first asks the other
+origin with a preflight (`OPTIONS`). An origin that answers plain `GET`s with `Access-Control-Allow-Origin` but no
+preflights, or whose `Access-Control-Allow-Headers` lacks `traceparent`, then fails a request that works without
+the SDK (`TypeError: Failed to fetch`). Until the SDK has an option to leave URLs out, the ways around it are to
+allow the `traceparent` header on that origin, to navigate to the redirecting URL instead of fetching it (a link or
+`location.assign`), or `captureNetwork: false`, which turns request tracing off altogether.
 
 For spans of your own, `tracer()` returns the SDK's OpenTelemetry tracer (`undefined` before `init()`):
 
@@ -708,9 +726,19 @@ Also exported: `DEFAULT_IGNORE_PATTERNS`, `SDK_VERSION`, the `TracewayFrontendCl
 
 ## Browser support and persistence
 
-The browser SDK needs modern JavaScript and Fetch. Web Crypto, IndexedDB and Web Locks are used when available;
-blocked storage falls back to memory. Web vitals are measured in browsers that have `Array.prototype.at` (Chrome 92,
-Safari 15.4 and later). Replay uploads use `fflate` for gzip and do not require `CompressionStream`.
+The browser SDK needs modern JavaScript and Fetch. The published code is ES2022 syntax as far as class fields and
+`??=` (Chrome and Edge 85, Firefox 79, Safari 14.1): an app that supports older browsers has to transpile it with
+its own code, which most bundlers do not do for `node_modules` by default. Web Crypto, IndexedDB and Web Locks are
+used when available; blocked storage falls back to memory. Two signals need a newer browser and are left out below
+it, while errors, logs, sessions and replay work: `fetch` / XHR tracing needs `Object.hasOwn` (Chrome 93, Firefox
+92, Safari 15.4), and web vitals need `Array.prototype.at` and `Array.prototype.findLast` (Chrome 97, Firefox 104,
+Safari 15.4). Replay uploads use `fflate` for gzip and do not require `CompressionStream`.
+
+Logs, spans and metrics go to Traceway as OTLP JSON, gzipped (`Content-Encoding: gzip`) where the browser has
+`CompressionStream` (Chrome 80, Firefox 113, Safari 16.4): a batch is then a fifth to a twentieth of its size. A
+batch under 1 KB, one sent while the page is hidden or closing, and everything sent to another provider's endpoint
+(`telemetry`) go uncompressed. A batch the server refuses (a 4xx other than 408 and 429) is dropped; one that fails
+otherwise is retried and then kept for the next page.
 
 Buffered telemetry shares one byte/age budget across pages. IndexedDB stores it per session, with a bounded
 sessionStorage navigation checkpoint because unload-time asynchronous writes can be abandoned. Replay segments

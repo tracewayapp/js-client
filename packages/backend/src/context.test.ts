@@ -226,13 +226,17 @@ describe("context", () => {
       expect(getTraceDuration()).toBe(0);
     });
 
-    it("should return elapsed time", async () => {
-      await withTraceContext({}, async () => {
-        await new Promise((r) => setTimeout(r, 20));
-        const duration = getTraceDuration();
-        expect(duration).toBeGreaterThanOrEqual(15);
-        expect(duration).toBeLessThan(100);
-      });
+    it("should return elapsed time", () => {
+      // On a fake clock: a real timer's elapsed time has no upper bound on a busy machine.
+      vi.useFakeTimers();
+      try {
+        withTraceContext({}, () => {
+          vi.advanceTimersByTime(20);
+          expect(getTraceDuration()).toBe(20);
+        });
+      } finally {
+        vi.useRealTimers();
+      }
     });
   });
 

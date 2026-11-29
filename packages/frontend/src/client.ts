@@ -69,7 +69,11 @@ import {
 import { ErrorLimiter, type ErrorLimits } from "./error-limiter.js";
 import { debugLog, guarded } from "./guarded.js";
 import { debugIdsForStackTrace } from "./debug-ids.js";
-import { collectDefaultAttributes, viewport } from "./default-attributes.js";
+import {
+  collectDefaultAttributes,
+  forgetViewport,
+  viewport,
+} from "./default-attributes.js";
 import { routeTemplate, ScreenState } from "./screen-state.js";
 import { browserResourceAttributes } from "./otel/browser-resource.js";
 import {
@@ -110,6 +114,7 @@ import { ReplayController } from "./replay/replay-controller.js";
 import type { SessionInfo } from "./session/session-manager.js";
 import { SessionManager } from "./session/session-manager.js";
 import { RecordingsTransport } from "./transport/recordings.js";
+import { BodyEncoder, OtlpFetchTransport } from "./transport/otlp-fetch.js";
 import { MetricsRecorder } from "./otel/metrics-recorder.js";
 import { findRoute } from "./otel/route-detect.js";
 import { TelemetryPersistence } from "./persistence/telemetry-persistence.js";
@@ -127,6 +132,39 @@ const HEALTH_DELAY_MS = 1_000;
 const MAX_HEALTH_DELAY_MS = 300_000;
 /** A flush hands the whole buffer to the batch processor at once; its default queue of 2048 drops the rest. */
 const FLUSH_QUEUE_SIZE = 16_384;
+
+/** Characters of a message or log line (`captureMessage`, `log`), as of a console line. */
+const MAX_BODY_CHARS = 16_384;
+/** Characters of one attribute value: an exception's message or stack, action data, an address. */
+const MAX_ATTRIBUTE_CHARS = 65_536;
+/** UTF-8 bytes of the app's attributes in one remote config poll. */
+const MAX_DESCRIBED_BYTES = 56 * 1024;
+/** Marker events an `emit` action may set off through other triggers, one inside the other. */
+const MAX_EMIT_DEPTH = 4;
+
+function cut(text: string): string {
+  return typeof text === "string" && text.length > MAX_BODY_CHARS
+    ? text.slice(0, MAX_BODY_CHARS)
+    : text;
+}
+
+/**
+ * `sessionRecordingSegmentDuration` as it is used: 5 seconds to 5 minutes, and 30 seconds for what is not a number.
+ * Every segment starts with a snapshot of the whole page: `30`, seconds taken for milliseconds, took one with
+ * nearly every change, and `NaN` never ended the first segment.
+ */
+function segmentDuration(value: unknown): number {
+  if (value === undefined) return 30_000;
+  const used =
+    typeof value === "number" && Number.isFinite(value)
+      ? Math.min(Math.max(value, 5_000), 300_000)
+      : 30_000;
+  if (used !== value)
+    setupWarning(
+      `sessionRecordingSegmentDuration is in milliseconds, 5000 to 300000; using ${used}`,
+    );
+  return used;
+}
 
 export const DEFAULT_IGNORE_PATTERNS: Array<string | RegExp> = [
   "Failed to fetch",
@@ -469,6 +507,8 @@ export class TracewayFrontendClient {
   private readonly metrics: MetricsRecorder;
   private restoreGlobals: (() => void) | null = null;
   private unloading = false;
+  private readonly encoder = new BodyEncoder();
+  private emitDepth = 0;
   private started = false;
   private opamp: OpampHttpClient | null = null;
   private resourceAttributes: Record<string, unknown> = {};
@@ -617,10 +657,13 @@ export class TracewayFrontendClient {
     this.replay = new ReplayController(
       this.sessions,
       this.recordings,
-      options.sessionRecordingSegmentDuration,
+      segmentDuration(options.sessionRecordingSegmentDuration),
     );
 
-    const exportDelay = options.exportDelayMs ?? 1000;
+    // At least 100 ms: `0` sent every record as a request of its own.
+    const exportDelay = Number.isFinite(options.exportDelayMs)
+      ? Math.max(options.exportDelayMs!, 100)
+      : 1000;
     this.persistence = new TelemetryPersistence(
       options.telemetry
         ? JSON.stringify([token, this.endpoints.logs, this.endpoints.traces])
@@ -633,10 +676,13 @@ export class TracewayFrontendClient {
       exporter: new RoutingLogExporter(
         new PersistingLogExporter(
           options.logExporter ??
-            new OTLPLogExporter({
-              url: this.endpoints.logs,
-              headers: this.telemetryHeaders("logs"),
-            }),
+            this.sending(
+              new OTLPLogExporter({
+                url: this.endpoints.logs,
+                headers: this.telemetryHeaders("logs"),
+              }),
+              "logs",
+            ),
           () => this.persistence.exporterOutbox(),
           (eventName) => this.canExportLog(eventName),
         ),
@@ -653,10 +699,13 @@ export class TracewayFrontendClient {
     this.spanSink = new BatchSpanProcessor({
       exporter: new PersistingSpanExporter(
         options.spanExporter ??
-          new OTLPTraceExporter({
-            url: this.endpoints.traces,
-            headers: this.telemetryHeaders("traces"),
-          }),
+          this.sending(
+            new OTLPTraceExporter({
+              url: this.endpoints.traces,
+              headers: this.telemetryHeaders("traces"),
+            }),
+            "traces",
+          ),
         () => this.persistence.exporterOutbox(),
         () => this.control.canExport("network"),
       ),
@@ -672,10 +721,12 @@ export class TracewayFrontendClient {
       );
       this.tracewaySink = new BatchLogRecordProcessor({
         exporter: new PersistingLogExporter(
-          new OTLPLogExporter({
-            url: traceway.logs,
-            headers: { Authorization: `Bearer ${token}` },
-          }),
+          this.sending(
+            new OTLPLogExporter({
+              url: traceway.logs,
+              headers: { Authorization: `Bearer ${token}` },
+            }),
+          ),
           () => this.tracewayPersistence?.exporterOutbox() ?? null,
           (name) => this.isTracewayLog(name) && this.canExportLog(name),
         ),
@@ -797,6 +848,7 @@ export class TracewayFrontendClient {
 
     this.loggerProvider = new LoggerProvider({
       resource,
+      logRecordLimits: { attributeValueLengthLimit: MAX_ATTRIBUTE_CHARS },
       processors: [new ControlLogProcessor(() => this.router, this.logSink)],
     });
     this.tracerProvider = new TracerProvider({
@@ -813,6 +865,8 @@ export class TracewayFrontendClient {
     this.logger = this.loggerProvider.getLogger(SCOPE_NAME, SDK_VERSION);
     this.restoreGlobals = standInForGlobals();
 
+    forgetViewport();
+    window.addEventListener("resize", forgetViewport);
     this.sessions.start();
     this.persistence.start(this.sessions.currentId());
     this.tracewayPersistence?.start(null);
@@ -835,7 +889,13 @@ export class TracewayFrontendClient {
         applyCustomAttributes: (error) => ((this.thrown = error), {}),
       }),
     ];
-    if (this.options.captureNetwork !== false) {
+    // The fetch and XHR instrumentations call `Object.hasOwn` for every request. Where it is missing (before Chrome
+    // 93, Firefox 92 and Safari 15.4) they would record nothing, and a `fetch(request, init)` whose body they had
+    // already taken would fail in the app: there the SDK leaves requests alone.
+    if (
+      this.options.captureNetwork !== false &&
+      typeof Object.hasOwn === "function"
+    ) {
       const corsUrls = this.options.propagateTraceHeaderCorsUrls;
       const networkConfig = {
         ignoreUrls: [ownUrls],
@@ -859,18 +919,19 @@ export class TracewayFrontendClient {
         new ConsoleInstrumentation({ messageSerializer: consoleText }),
       );
     if (this.options.captureNavigation !== false)
-      instrumentations.push(new SafeNavigationInstrumentation());
+      instrumentations.push(new SafeNavigationInstrumentation({ enabled: false }));
     if (this.options.captureUserActions !== false)
       instrumentations.push(new ClickInstrumentation());
-    // web-vitals 6 calls Array.prototype.at, which browsers before Chrome 92 and Safari 15.4 lack: there every
-    // reported metric would throw a TypeError and arrive as an issue.
+    // web-vitals 6 calls Array.prototype.at and findLast, which browsers before Chrome 97, Firefox 104 and Safari
+    // 15.4 lack: there a reported metric would throw a TypeError and arrive as an issue.
     if (
       this.options.captureWebVitals !== false &&
-      typeof Array.prototype.at === "function"
+      typeof Array.prototype.at === "function" &&
+      typeof (Array.prototype as { findLast?: unknown }).findLast === "function"
     )
       instrumentations.push(new WebVitalsInstrumentation());
     if (this.options.captureResourceTiming !== false)
-      instrumentations.push(new NavigationTimingInstrumentation());
+      instrumentations.push(new NavigationTimingInstrumentation({ enabled: false }));
     if (this.options.captureLongTasks !== false) {
       const longTasks = new LongTaskInstrumentation();
       longTasks.sink = this.metrics;
@@ -1004,16 +1065,8 @@ export class TracewayFrontendClient {
     let err: Error;
     if (error instanceof Error) err = error;
     else {
-      let message: string;
-      try {
-        message =
-          typeof error === "string"
-            ? error
-            : (JSON.stringify(error) ?? String(error));
-      } catch {
-        message = "Non-Error exception (unserializable thrown value)";
-      }
-      err = new Error(message);
+      // Written without running the value's code (`toJSON`, getters), and bounded.
+      err = new Error(cut(typeof error === "string" ? error : safeJson(error)));
     }
     this.thrown = error;
     this.logger?.emit({
@@ -1034,7 +1087,7 @@ export class TracewayFrontendClient {
       eventName: EVENT_MESSAGE,
       severityNumber: SeverityNumber.INFO,
       severityText: "INFO",
-      body: message,
+      body: cut(message),
       attributes: { ...attributes },
     });
   }
@@ -1049,7 +1102,7 @@ export class TracewayFrontendClient {
     this.logger?.emit({
       severityNumber: severityNumberOf(severity),
       severityText: severity.toUpperCase(),
-      body: message,
+      body: cut(message),
       attributes: {
         ...this.globalAttributes,
         ...attributes,
@@ -1089,8 +1142,10 @@ export class TracewayFrontendClient {
     });
   }
 
+  // An attribute set to the value it has changes nothing: no session update, no remote config poll. An app may
+  // set its attributes on every render.
   setAttribute(key: string, value: string): void {
-    if (!key) return;
+    if (!key || this.globalAttributes[key] === value) return;
     this.globalAttributes[key] = value;
     this.refreshSession();
   }
@@ -1098,7 +1153,7 @@ export class TracewayFrontendClient {
   setAttributes(attrs: Record<string, string>): void {
     let changed = false;
     for (const [key, value] of Object.entries(attrs ?? {})) {
-      if (!key) continue;
+      if (!key || this.globalAttributes[key] === value) continue;
       this.globalAttributes[key] = value;
       changed = true;
     }
@@ -1210,6 +1265,7 @@ export class TracewayFrontendClient {
       () => this.sessions.close(),
       () => this.deregisterInstrumentations?.(),
       () => this.restoreGlobals?.(),
+      () => window.removeEventListener("resize", forgetViewport),
     ]);
     this.stopSequenceActions = this.opamp = null;
     this.deregisterInstrumentations = this.restoreGlobals = null;
@@ -1350,18 +1406,25 @@ export class TracewayFrontendClient {
   /** One attempt; the recorder decides what a failure means. Resolves with the status, 0 without an answer. */
   private sendMetrics(body: string, keepalive: boolean): Promise<number> {
     if (typeof fetch === "undefined") return Promise.resolve(400);
-    return fetch(this.endpoints.metrics, {
-      method: "POST",
-      headers: {
-        ...this.telemetryHeaders("metrics"),
-        "Content-Type": "application/json",
-      },
-      body,
-      keepalive,
-    }).then(
-      (response) => response.status,
-      () => 0,
-    );
+    const post = (sent: BodyInit, gzip: boolean) =>
+      fetch(this.endpoints.metrics, {
+        method: "POST",
+        headers: {
+          ...this.telemetryHeaders("metrics"),
+          "Content-Type": "application/json",
+          ...(gzip ? { "Content-Encoding": "gzip" } : {}),
+        },
+        body: sent,
+        keepalive,
+      }).then(
+        (response) => response.status,
+        () => 0,
+      );
+    // A closing page's upload starts in this task.
+    if (keepalive || !this.toTraceway("metrics")) return post(body, false);
+    return this.encoder
+      .encode(body)
+      .then((encoded) => post(encoded.body as BodyInit, encoded.gzip));
   }
 
   setMetricDimension(key: string, value: string | null): void {
@@ -1401,13 +1464,40 @@ export class TracewayFrontendClient {
     this.metrics.count(name, n, dims);
   }
 
+  /** Whether `kind` goes to Traceway, which takes gzip; another provider's endpoint may not allow the header. */
+  private toTraceway(kind: "logs" | "traces" | "metrics"): boolean {
+    const telemetry = this.options.telemetry;
+    return !(telemetry?.[kind] || telemetry?.url);
+  }
+
+  /**
+   * `exporter` sending through the SDK's own transport, which gzips: the transport the exporter comes with cannot.
+   * Without a `kind` it is the exporter of session metadata, which always goes to Traceway. The transport sits
+   * behind private fields: an exporter of another shape is left as it is, and sends uncompressed as it was made.
+   */
+  private sending<T>(exporter: T, kind?: "logs" | "traces"): T {
+    const delegate = (exporter as { _delegate?: { _transport?: unknown } })._delegate;
+    if (delegate?._transport)
+      delegate._transport = new OtlpFetchTransport(
+        kind ? this.endpoints[kind] : `${this.endpoints.base}/api/otel/v1/logs`,
+        {
+          ...(kind
+            ? this.telemetryHeaders(kind)
+            : { Authorization: `Bearer ${this.token}` }),
+          "Content-Type": "application/json",
+        },
+        !kind || this.toTraceway(kind) ? this.encoder : null,
+      );
+    return exporter;
+  }
+
   private telemetryHeaders(
     kind: "logs" | "traces" | "metrics",
   ): Record<string, string> {
     const telemetry = this.options.telemetry;
-    return telemetry?.[kind] || telemetry?.url
-      ? { ...telemetry.headers, ...telemetry[kind]?.headers }
-      : { Authorization: `Bearer ${this.token}` };
+    return this.toTraceway(kind)
+      ? { Authorization: `Bearer ${this.token}` }
+      : { ...telemetry!.headers, ...telemetry![kind]?.headers };
   }
 
   private isTracewayLog(name: string | undefined): boolean {
@@ -1445,6 +1535,10 @@ export class TracewayFrontendClient {
     );
     if (!body) return "drop";
     try {
+      const encoded =
+        tracewayOnly || this.toTraceway(kind)
+          ? await this.encoder.encode(body)
+          : { body, gzip: false };
       const response = await fetch(
         tracewayOnly
           ? `${this.endpoints.base}/api/otel/v1/logs`
@@ -1460,8 +1554,9 @@ export class TracewayFrontendClient {
               ? { Authorization: `Bearer ${this.token}` }
               : this.telemetryHeaders(kind)),
             "Content-Type": "application/json",
+            ...(encoded.gzip ? { "Content-Encoding": "gzip" } : {}),
           },
-          body,
+          body: encoded.body as BodyInit,
         },
       );
       if (response.ok) return "sent";
@@ -1557,6 +1652,9 @@ export class TracewayFrontendClient {
       else if (Array.isArray(value)) nonIdentifying[key] = value.map(String);
     }
     let count = 0;
+    // The server takes 64 KiB a poll and answers a larger one 413, every time: the app's attributes get 56 KiB of
+    // it, the first ones set.
+    let bytes = 0;
     for (const [key, value] of Object.entries(this.globalAttributes)) {
       if (count++ >= 64) break;
       // Set by the app without a type check, a value may be anything (`currentUser?.id` is undefined).
@@ -1565,8 +1663,11 @@ export class TracewayFrontendClient {
         (typeof value === "string"
           ? value.length <= 1024
           : ["number", "boolean"].includes(typeof value))
-      )
+      ) {
+        bytes += new TextEncoder().encode(key + value).byteLength;
+        if (bytes > MAX_DESCRIBED_BYTES) break;
         nonIdentifying[key] = value;
+      }
     }
     const sessionId = this.sessions.currentId();
     if (sessionId) nonIdentifying[ATTR_SESSION_ID] = sessionId;
@@ -1991,11 +2092,18 @@ export class TracewayFrontendClient {
         this.streamFor([], true, now + action.durationSeconds * 1000);
         return;
       case "emit":
-        this.logger?.emit({
-          eventName: action.eventName,
-          severityNumber: SeverityNumber.INFO,
-          attributes: { ...action.attributes },
-        });
+        // The marker event may fire a trigger itself, even the one that emitted it: a few rounds, not without end.
+        if (this.emitDepth >= MAX_EMIT_DEPTH) return;
+        this.emitDepth++;
+        try {
+          this.logger?.emit({
+            eventName: action.eventName,
+            severityNumber: SeverityNumber.INFO,
+            attributes: { ...action.attributes },
+          });
+        } finally {
+          this.emitDepth--;
+        }
         return;
       case "capture":
         this.startLocalCapture(action, exceptionId, triggerId ?? "local");
@@ -2169,7 +2277,7 @@ export class TracewayFrontendClient {
     this.collectionBudget.admit(session.id, 0, 0);
     this.healthDelayMs = HEALTH_DELAY_MS;
     this.healthReported = false;
-    this.unloading = false;
+    this.unloading = this.encoder.hidden = false;
     this.triggers.resetSession();
     try {
       const saved = JSON.parse(
@@ -2195,6 +2303,7 @@ export class TracewayFrontendClient {
     unloading: boolean,
   ): void {
     this.unloading = unloading;
+    if (unloading) this.encoder.pageHidden();
     // Before the session id changes: a batch carries one session's sample rate.
     this.metrics.flush(unloading);
     // The closing event leaves before the replay: an unloading page may send 64 KiB in all, and the request
@@ -2209,12 +2318,13 @@ export class TracewayFrontendClient {
   }
 
   private onHidden(): void {
+    this.encoder.pageHidden();
     this.replay.onHidden();
     void this.flushQueued().catch(() => undefined);
   }
 
   private onVisible(): void {
-    this.unloading = false;
+    this.unloading = this.encoder.hidden = false;
     this.replay.onVisible();
     if (
       this.opamp &&

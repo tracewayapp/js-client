@@ -5,10 +5,11 @@ import type {
   ReadableLogRecord,
 } from "@opentelemetry/sdk-logs";
 import type { ReadableSpan, SpanExporter } from "@opentelemetry/sdk-trace";
+import { OtlpRefused } from "../transport/otlp-fetch.js";
 import { logsToJson, spansToJson } from "./otlp-json.js";
 import type { Outbox } from "./outbox.js";
 
-/** Hands a batch the OTLP exporter gave up on to the outbox instead of dropping it. */
+/** Hands a batch the OTLP exporter gave up on to the outbox instead of dropping it, unless the server refused it. */
 export class PersistingLogExporter implements LogRecordExporter {
   constructor(
     private readonly inner: LogRecordExporter,
@@ -29,6 +30,8 @@ export class PersistingLogExporter implements LogRecordExporter {
       const outbox = this.outbox();
       if (
         result.code !== ExportResultCode.SUCCESS &&
+        // What the server refused it would refuse again.
+        !(result.error instanceof OtlpRefused) &&
         outbox &&
         records.length > 0
       ) {
@@ -66,6 +69,7 @@ export class PersistingSpanExporter implements SpanExporter {
       const outbox = this.outbox();
       if (
         result.code !== ExportResultCode.SUCCESS &&
+        !(result.error instanceof OtlpRefused) &&
         outbox &&
         spans.length > 0
       ) {

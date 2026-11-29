@@ -6,6 +6,8 @@ export type SendResult = "sent" | "retry" | "drop";
 const MAX_ATTEMPTS = 8;
 const MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const MAX_BATCHES = 200;
+/** Characters of batches kept, the newest: about 8 MiB of the origin's storage, and of uploads once it is back. */
+const MAX_CHARS = 8 * 1024 * 1024;
 
 /**
  * OTLP batches that could not be sent: offline, a server error, or more than
@@ -92,11 +94,17 @@ export class Outbox {
 
   private async drainLocked(): Promise<void> {
     const batches = await listByToken(OUTBOX_STORE, this.token);
+    // Oldest first: the index of the oldest batch that still fits the size limit, counted from the newest.
+    let chars = 0;
+    let fits = batches.length;
+    while (fits > 0 && chars + batches[fits - 1]!.body.length <= MAX_CHARS)
+      chars += batches[--fits]!.body.length;
     const stale = batches.filter(
       (b, i) =>
         this.now() - b.createdAtMs > MAX_AGE_MS ||
         b.attempts >= MAX_ATTEMPTS ||
-        i < batches.length - MAX_BATCHES,
+        i < batches.length - MAX_BATCHES ||
+        i < fits,
     );
     await deleteIds(
       OUTBOX_STORE,
