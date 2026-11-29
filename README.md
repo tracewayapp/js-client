@@ -31,7 +31,7 @@ Page-load metrics wait until export to pick up the landing route's name. Path no
 
 ## Migration guide from v1 to v2
 
-The v2 browser SDK uses OpenTelemetry for logs, request spans, and real user monitoring (RUM) metrics. Traceway can manage collection remotely over OpAMP and store session replay separately. These changes apply to the browser SDK and its React, Vue, Svelte, and jQuery wrappers. `@tracewayapp/react-native` shares the version number but keeps its own API and its native `/api/report` transport, so a React Native app has nothing to migrate.
+The v2 browser SDK uses OpenTelemetry for logs, request spans, and real user monitoring (RUM) metrics. Traceway can manage collection remotely over OpAMP and store session replay separately. These changes apply to the browser SDK and its React, Vue, Svelte, and jQuery wrappers. Since 2.1 `@tracewayapp/react-native` runs the same pipeline and adds session replay recorded by the native Android and iOS SDKs; its 1.x calls still work, and the app has to be rebuilt because the package now has native code (see its [README](packages/react-native#upgrading-from-1x)).
 
 Upgrade the Traceway packages your application installs directly to the same version. A vanilla browser app needs only the frontend package. A React app can install the React wrapper, which pulls in the matching frontend SDK.
 
@@ -220,7 +220,7 @@ Every package below lives in `packages/<name>/` and is published as `@tracewayap
 
 | Package | Version | Description |
 |---------|---------|-------------|
-| [`@tracewayapp/react-native`](packages/react-native) | <a href="https://www.npmjs.com/package/@tracewayapp/react-native"><img src="https://img.shields.io/npm/v/@tracewayapp/react-native.svg" alt="npm"></a> | React Native + Expo — `ErrorUtils` global handler, `fetch` / XHR actions, console logs, device info attributes. Pure JS, works in Expo Go |
+| [`@tracewayapp/react-native`](packages/react-native) | <a href="https://www.npmjs.com/package/@tracewayapp/react-native"><img src="https://img.shields.io/npm/v/@tracewayapp/react-native.svg" alt="npm"></a> | React Native + Expo — OpenTelemetry logs, traces and metrics from JavaScript (errors, console, requests, navigation, taps, sessions), session replay from the native Android and iOS recorders. Has a native module; in Expo Go it sends telemetry without replay |
 
 ### Foundation
 
@@ -271,7 +271,7 @@ These packages are no longer actively developed. New backend integrations should
 
 In 2.x, `frontend` exports OpenTelemetry (OTLP/HTTP JSON) with local collection settings or optional Traceway OpAMP control (`@tracewayapp/opamp`); replay goes to a separate recordings endpoint. See `INTERNAL_DOCS.md` for the design.
 
-`@tracewayapp/core` is platform-agnostic: the native report types, `EventBuffer`, `parseConnectionString` and `generateUUID`, plus the 2.x settings, triggers, ring buffer and metric aggregation. `frontend` is the browser SDK with rrweb; the framework wrappers (`react`, `vue`, `svelte`, `jquery`) are thin layers on top. `react-native` does **not** depend on `frontend` — it builds directly on `core` so the bundle stays free of `rrweb` and other browser-only APIs that don't exist on Hermes / JSC. `sourcemap-upload` and `bundler-plugin` are build-time tools that depend on none of the packages above.
+`@tracewayapp/core` is platform-agnostic: the native report types, `EventBuffer`, `parseConnectionString` and `generateUUID`, plus the 2.x settings, triggers, ring buffer and metric aggregation. `frontend` is the browser SDK with rrweb; the framework wrappers (`react`, `vue`, `svelte`, `jquery`) are thin layers on top. `react-native` does **not** depend on `frontend`: it is built on `core` and `opamp`, and its build takes the parts of the browser pipeline that need no browser (the router, the event names, the OTLP JSON helpers) from `frontend`'s sources, so the bundle stays free of `rrweb` and other browser-only APIs that don't exist on Hermes. Its session replay is native code (`android/`, `ios/`). `sourcemap-upload` and `bundler-plugin` are build-time tools that depend on none of the packages above.
 
 ## Getting started as a user
 
@@ -319,7 +319,7 @@ js-client/
 │   │   └── examples/
 │   │       └── svelte-demo/
 │   ├── jquery/
-│   ├── react-native/      # RN + Expo — built on @tracewayapp/core only
+│   ├── react-native/      # RN + Expo: JS pipeline, native replay module (android/, ios/)
 │   │   └── examples/
 │   │       └── expo-demo/
 │   ├── sourcemap-upload/  # CLI for uploading .map files
@@ -414,7 +414,7 @@ For the deprecated `backend` and `nestjs` packages, `deprecate.sh` is a separate
 
 ## Lockstep versioning
 
-Why every active package shares a single version: the framework wrappers (`react`, `vue`, `svelte`, `jquery`) all depend on a specific `@tracewayapp/frontend` version, and `react-native` depends on a specific `@tracewayapp/core` version. Bumping any one package without rebuilding the others would create a window where `npm install @tracewayapp/react` pulls in an incompatible `frontend`. Lockstep avoids that.
+Why every active package shares a single version: the framework wrappers (`react`, `vue`, `svelte`, `jquery`) all depend on a specific `@tracewayapp/frontend` version, and `react-native` depends on specific `@tracewayapp/core` and `@tracewayapp/opamp` versions. Bumping any one package without rebuilding the others would create a window where `npm install @tracewayapp/react` pulls in an incompatible `frontend`. Lockstep avoids that.
 
 The deprecated `backend` and `nestjs` packages are excluded from this rule — they're frozen at `1.0.3` and won't get version bumps anymore.
 

@@ -12,9 +12,8 @@ interface TracewayErrorBoundaryState {
 }
 
 /**
- * @deprecated Since v1.1.0 — `TracewayProvider` now catches render errors and
- * reports them automatically. Use `TracewayErrorBoundary` only if you need a
- * custom `fallback` UI for a subtree. It will be removed in v2.
+ * Reports what its children throw while rendering and shows `fallback` in their place. `TracewayProvider` reports
+ * render errors itself and throws them on; use this where a part of the screen should be replaced instead.
  */
 export class TracewayErrorBoundary extends Component<
   TracewayErrorBoundaryProps,

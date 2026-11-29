@@ -1,7 +1,7 @@
 // Metro config for the Expo demo app.
 //
-// We resolve `@tracewayapp/react-native` and `@tracewayapp/core` to the
-// workspace packages so changes to the SDK are picked up without publishing.
+// We resolve `@tracewayapp/react-native`, `@tracewayapp/core` and `@tracewayapp/opamp` to
+// the workspace packages so changes to the SDK are picked up without publishing.
 // React and React Native are pinned to this example's own node_modules via
 // `resolveRequest` — including subpath imports like `react/jsx-runtime` that
 // Babel's automatic JSX transform generates. Without that, when Metro
@@ -31,6 +31,7 @@ config.resolver.extraNodeModules = {
     "packages/react-native",
   ),
   "@tracewayapp/core": path.resolve(workspaceRoot, "packages/core"),
+  "@tracewayapp/opamp": path.resolve(workspaceRoot, "packages/opamp"),
 };
 
 const reactDir = path.dirname(

@@ -1,0 +1,25 @@
+# After flow.yaml: the app is stopped and started again (the session goes on: a restart inside the session
+# timeout), then an error nothing catches ends it, as a fatal JavaScript error does in a release build. Started
+# once more, the SDK has the crash's report and its replay clip on the server.
+appId: com.tracewayapp.rndemo
+---
+- launchApp
+- extendedWaitUntil:
+    visible: "Browse the catalog"
+    timeout: 60000
+- tapOn:
+    id: "open-diagnostics"
+- assertVisible: "Handled exception"
+- tapOn:
+    id: "diag-uncaught"
+# The report is sent, then React Native ends the app.
+- waitForAnimationToEnd:
+    timeout: 8000
+- launchApp
+- extendedWaitUntil:
+    visible: "Browse the catalog"
+    timeout: 60000
+# What the run before could not send (a clip written to disk on Android) leaves now.
+- waitForAnimationToEnd:
+    timeout: 15000
+- pressKey: Home

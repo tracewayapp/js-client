@@ -9,8 +9,74 @@ export const WIRE_FIXED64 = 1;
 export const WIRE_LENGTH = 2;
 export const WIRE_FIXED32 = 5;
 
-const encoder = new TextEncoder();
-const decoder = new TextDecoder();
+// A JavaScript engine without the Encoding API (Hermes before it had TextDecoder, which React Native runs on)
+// gets the same bytes from the two functions below.
+const encoder = typeof TextEncoder === "function" ? new TextEncoder() : null;
+const decoder = typeof TextDecoder === "function" ? new TextDecoder() : null;
+
+/** UTF-8 bytes of `text`; a lone surrogate becomes U+FFFD, as `TextEncoder` writes it. */
+export function utf8Encode(text: string): Uint8Array {
+  return encoder ? encoder.encode(text) : encodeUtf8(text);
+}
+
+/** `utf8Encode` without `TextEncoder`. */
+export function encodeUtf8(text: string): Uint8Array {
+  const out: number[] = [];
+  for (let i = 0; i < text.length; i++) {
+    let code = text.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const low = text.charCodeAt(i + 1);
+      if (low >= 0xdc00 && low <= 0xdfff) {
+        code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
+        i++;
+      } else code = 0xfffd;
+    } else if (code >= 0xdc00 && code <= 0xdfff) code = 0xfffd;
+    if (code < 0x80) out.push(code);
+    else if (code < 0x800) out.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
+    else if (code < 0x10000)
+      out.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+    else
+      out.push(
+        0xf0 | (code >> 18),
+        0x80 | ((code >> 12) & 0x3f),
+        0x80 | ((code >> 6) & 0x3f),
+        0x80 | (code & 0x3f),
+      );
+  }
+  return Uint8Array.from(out);
+}
+
+/** The text of UTF-8 `bytes`; a sequence that is not UTF-8 becomes U+FFFD, as `TextDecoder` reads it. */
+export function utf8Decode(bytes: Uint8Array): string {
+  return decoder ? decoder.decode(bytes) : decodeUtf8(bytes);
+}
+
+/** `utf8Decode` without `TextDecoder`. */
+export function decodeUtf8(bytes: Uint8Array): string {
+  let out = "";
+  for (let i = 0; i < bytes.length; ) {
+    const first = bytes[i++]!;
+    let code = 0xfffd;
+    const more = first < 0x80 ? 0 : first >> 5 === 0x6 ? 1 : first >> 4 === 0xe ? 2 : first >> 3 === 0x1e ? 3 : -1;
+    if (more === 0) code = first;
+    else if (more > 0 && i + more <= bytes.length) {
+      let value = first & (0xff >> (more + 2));
+      let valid = true;
+      for (let k = 0; k < more; k++) {
+        const next = bytes[i + k]!;
+        if (next >> 6 !== 0x2) valid = false;
+        value = (value << 6) | (next & 0x3f);
+      }
+      const least = more === 1 ? 0x80 : more === 2 ? 0x800 : 0x10000;
+      if (valid && value >= least && value <= 0x10ffff && !(value >= 0xd800 && value <= 0xdfff)) {
+        code = value;
+        i += more;
+      }
+    }
+    out += String.fromCodePoint(code);
+  }
+  return out;
+}
 
 export class Writer {
   private chunks: number[] = [];
@@ -51,7 +117,7 @@ export class Writer {
   }
 
   string(field: number, value: string, always = false): this {
-    return this.bytes(field, encoder.encode(value), always);
+    return this.bytes(field, utf8Encode(value), always);
   }
 
   double(field: number, value: number, always = false): this {
@@ -115,7 +181,7 @@ export class Reader {
   }
 
   string(): string {
-    return decoder.decode(this.bytes());
+    return utf8Decode(this.bytes());
   }
 
   double(): number {

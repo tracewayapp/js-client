@@ -1,11 +1,8 @@
 import type { ReadableLogRecord } from "@opentelemetry/sdk-logs";
 import type { ReadableSpan } from "@opentelemetry/sdk-trace";
-import {
-  JsonLogsSerializer,
-  JsonTraceSerializer,
-} from "@opentelemetry/otlp-transformer";
+import { logsToJson, spansToJson } from "./otlp-serialize.js";
 
-const decoder = new TextDecoder();
+export { logsToJson, spansToJson };
 
 /**
  * A buffered record is serialized to size it, again when the page is hidden and again when it is sent. The
@@ -32,14 +29,6 @@ export function recordJson(
 
 export function forgetJson(record: object): void {
   serialized.delete(record);
-}
-
-export function logsToJson(records: ReadableLogRecord[]): string {
-  return decoder.decode(JsonLogsSerializer.serializeRequest(records));
-}
-
-export function spansToJson(spans: ReadableSpan[]): string {
-  return decoder.decode(JsonTraceSerializer.serializeRequest(spans));
 }
 
 export const ATTR_CAPTURE_IDS = "traceway.capture.ids";

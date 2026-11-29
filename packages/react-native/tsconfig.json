@@ -2,10 +2,12 @@
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
     "outDir": "./dist",
-    "rootDir": "./src",
     "lib": ["ES2022", "DOM"],
     "jsx": "react-jsx",
-    "types": []
+    "types": [],
+    "paths": {
+      "react-native": ["./test/react-native-types.d.ts"]
+    }
   },
-  "include": ["src"]
+  "include": ["src", "test"]
 }

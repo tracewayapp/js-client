@@ -4,8 +4,8 @@
 
 All ten workspace packages move to 2.1.0 together, as the repo releases them: the browser packages (`core`,
 `opamp`, `frontend`, `react`, `vue`, `svelte`, `jquery`) and `react-native`, `sourcemap-upload` and
-`bundler-plugin`. `@tracewayapp/react-native` shares the version number and keeps its API; what was fixed in it is
-listed under [React Native](#react-native-tracewayappreact-native) below.
+`bundler-plugin`. `@tracewayapp/react-native` is rebuilt in this release: see
+[React Native](#react-native-tracewayappreact-native-opentelemetry-from-javascript-session-replay-from-the-native-sdks) below.
 
 ### New start API (`@tracewayapp/frontend`, React, Vue, Svelte, jQuery)
 
@@ -242,24 +242,60 @@ Fixes:
   and its load timing, which feeds the page load metrics. Both were reported to a logger that was not the SDK's
   yet, and lost.
 
-### React Native (`@tracewayapp/react-native`)
+### React Native (`@tracewayapp/react-native`): OpenTelemetry from JavaScript, session replay from the native SDKs
 
-- `init()` and `<TracewayProvider>` never throw. A missing or malformed connection string (a build without its
-  environment variable) threw `Invalid connection string` in the app's root render; it is now one `console.warn`,
-  and the SDK stays off. A second `init()` does nothing: it used to install every handler and wrapper again, so a
-  provider that mounted twice recorded and reported everything twice.
-- Uploads: any 2xx answer is a success (only 200 was, so a 204 was sent again without end). A failed upload is
-  retried after `retryDelayMs` (10 s), then after twice that, up to 5 minutes, instead of every 10 seconds for as
-  long as the app runs (360 uploads an hour); 401, 403 and 404 stop uploads until the app restarts, and any other
-  4xx, or a report that cannot be written as JSON (action data with a cycle), drops that report instead of
-  blocking every later one. At most 100 errors wait while uploads fail, and an upload gets 30 seconds.
-- `fetch(request)` with `distributedTraceHosts` keeps the `Request`'s own headers; only the trace header was sent,
-  so `Authorization` and `Content-Type` were lost. An argument `fetch` rejects is rejected by `fetch`, not thrown by
-  the wrapper, and a failing 5xx report no longer rejects the app's promise.
-- A `fetch` call is one network action. React Native's `fetch` is made of `XMLHttpRequest`, so each was recorded
-  twice.
-- Console lines are written like the browser SDK's: no getter and no `toJSON` of the app runs, and a line keeps at
-  most 16,384 characters.
+2.0 and 1.x posted reports to `/api/report` and recorded no screen. 2.1.0 is a new SDK with the same package name.
+
+- **Telemetry is the browser SDK's pipeline.** Exceptions, messages, console and `log()` lines, navigation, taps,
+  `track`/`recordAction` and session events are OTLP log records; requests are OTLP CLIENT spans; aggregates are OTLP
+  metrics. The router, the collection settings (`ControlState`), the trigger engine, captures and the OpAMP client
+  are the ones `@tracewayapp/frontend` runs, built into this package from the same source files, so a rule, trigger
+  or capture means the same on both. `/api/report` is no longer called.
+- **Session replay** comes from the wireframe recorder of the Traceway Android and iOS SDKs 2.1.0, through a native
+  module of this package (`android/`, `ios/`, autolinked): it reads the native views React Native renders to, turns
+  them into rrweb events and uploads them to `/api/recordings` itself. JavaScript tells it the session, the replay
+  settings and when an exception needs its clip (30 seconds by default); `recordAllSessions`, a rule, a trigger or a
+  capture streams the session. Both SDKs are dependencies of the module: `com.tracewayapp:traceway` 2.1.0 from Maven
+  on Android, the traceway-ios Swift package 2.1.0 on iOS. Without the native module (Expo Go) telemetry is sent and
+  the screen is not recorded.
+- **Start API**: `init({ token: "YOUR_TOKEN" })` and `<TracewayProvider token="…" baseUrl="…">`, as in the browser
+  packages. `init("token@https://host/api/report", options)` and the `connectionString` prop still work, deprecated.
+- **New**: `log`, `track`, `metric`, `count`, `setMetricDimension`, `setRoute`, `startInteraction`, `tracer`,
+  `refreshConfig`, `shutdown`, `getInstanceId`, `currentSessionId`; `captureException(error, attributes)` and
+  `captureMessage(message, attributes)`; `recordNavigation(path, action?, from?, route?)`; options `collection`,
+  `remoteConfig`, `sessionRecording`, `recordAllSessions`, `replayImages`, `fps`, `maxBufferFrames`,
+  `sessionTimeoutMs`, `captureUserActions`, `captureMetrics`, `captureUnhandledRejections`,
+  `propagateTraceHeaderCorsUrls`, `environment`, `serviceName`, `attributes`, `errorLimits`.
+- **`<TracewayMask>`** hides what it wraps from the replay (text as `*`, pictures as placeholders; `mode="blank"`
+  records an empty box). It is a `View` with `testID="traceway-mask"` / `"traceway-blank"`, the marker the native
+  recorders read, so the `testID` alone does the same.
+- **Sessions** follow the mobile SDKs: one per run of the app, continued after a restart or a return from the
+  background within 15 minutes (`sessionTimeoutMs`), an hour at the longest. A session an earlier run left open is
+  ended at its last activity.
+- **Metrics**, with the mobile SDKs' names: `app.session`, `app.user` and `app.user.affected` (`crash`,
+  `failed_request`; once a day per installation), `app.crash` (a fatal JavaScript error in a release build),
+  `app.request.duration`, `app.request.failed` and `app.request.bytes` by host, and the app's `metric()`/`count()`.
+- **Taps** reported by the native touch tracker are `browser.user_action.click` records with the mobile attributes
+  (`app.widget.*`, `app.screen.coordinate.*`).
+- **Requests** are traced from `XMLHttpRequest`, which React Native's `fetch` is built on, so each request is one
+  span. `traceparent` goes to the URLs named in `propagateTraceHeaderCorsUrls`; the `traceway-trace-id` header is
+  gone, and `distributedTraceHosts` now names hosts that get `traceparent`.
+- **Unhandled promise rejections** are reported on Hermes (`captureUnhandledRejections`, on by default).
+- **A fatal JavaScript error** in a release build is handed to React Native's handler once its report was sent, or
+  after two seconds; it is reported whatever `ignoreErrors`, `beforeCapture` and the error limits say.
+- **Still working from 1.x**: `captureExceptionWithAttributes`, `setDeviceAttributes` (now `setAttributes`),
+  `recordNavigation(from, to)` (read the 1.x way when its second argument is not a navigation action),
+  `TracewayErrorBoundary`, `useTraceway`, `useTracewayAttributes`, `TracewayAttributes`, `formatStackTrace`,
+  `DEFAULT_IGNORE_PATTERNS`. Ignored with one warning: `debounceMs`, `retryDelayMs`, `eventsWindowMs`,
+  `eventsMaxCount`, `captureDeviceInfo`. Removed: `collectSyncDeviceInfo`, `DISTRIBUTED_TRACE_HEADER`,
+  `getActiveDistributedTraceId`.
+- **Expo config plugin**: `"plugins": ["@tracewayapp/react-native"]` builds pods as dynamic frameworks (React
+  Native links the iOS SDK's Swift package only then) and leaves the OSGi metadata file out of the Android app that
+  the SDK's OpenTelemetry jars and React Native's `jspecify` both carry. An app without Expo sets both by hand.
+- **Requirements**: React Native 0.76 or later; the app has to be rebuilt (`pod install`; a development build for
+  Expo). Remote collection settings need a Traceway server that serves them to React Native projects.
+- `@tracewayapp/opamp`: the wire codec no longer needs `TextEncoder`/`TextDecoder` (Hermes got `TextDecoder` late);
+  `utf8Encode` and `utf8Decode` are exported.
 
 ### Core (`@tracewayapp/core`)
 

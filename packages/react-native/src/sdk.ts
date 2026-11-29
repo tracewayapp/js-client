@@ -1,200 +1,257 @@
-import { nowISO, parseConnectionString } from "@tracewayapp/core";
+import type { Tracer } from "@opentelemetry/api";
+import { debugLog, guarded, setupWarning } from "@tracewayapp/core";
 import {
   TracewayReactNativeClient,
+  type TracewayLogLevel,
   type TracewayReactNativeOptions,
 } from "./client.js";
-import { formatStackTrace } from "./stack-trace.js";
-import { installGlobalHandlers } from "./global-handlers.js";
-import {
-  installFetchInstrumentation,
-  setApiHost,
-} from "./fetch-instrumentation.js";
-import {
-  installXhrInstrumentation,
-  setXhrApiHost,
-} from "./xhr-instrumentation.js";
-import { installConsoleInstrumentation } from "./console-instrumentation.js";
-import { recordNavigationOn } from "./navigation.js";
-import { collectSyncDeviceInfo } from "./device-info.js";
+import { interactionOf, type TracewayInteraction } from "./interaction.js";
 
 let client: TracewayReactNativeClient | null = null;
-let warned = false;
-
-/** @internal — exposed for tests. */
-export function _resetForTesting(): void {
-  client = null;
-  warned = false;
-  setApiHost(null);
-  setXhrApiHost(null);
-}
 
 /** @internal — exposed for tests. */
 export function _getClient(): TracewayReactNativeClient | null {
   return client;
 }
 
-/** One step of `init`: a part of the SDK that cannot start must not stop the app, or the other parts. */
-function contained(step: () => void): void {
-  try {
-    step();
-  } catch {
-    // That part stays off.
-  }
-}
-
 /**
- * Starts the SDK. It never throws: with a connection string it cannot use (a build without its environment
- * variable) it logs one warning and the SDK stays off, every other function a no-op. Calling it again once it
- * has started does nothing: the handlers and the `fetch`, XHR and console wrappers are installed once per app.
+ * Starts the SDK: `init({ token: "YOUR_TOKEN" })`, with `baseUrl` for a server of your own. A second call does
+ * nothing until `shutdown()`. A start that cannot work (no token, a URL that is none) logs one warning and leaves
+ * the SDK off; it never throws.
  */
+export function init(options: TracewayReactNativeOptions): void;
+/** @deprecated Use `init({ token, baseUrl })`. A 1.x connection string still works, with one warning. */
 export function init(
   connectionString: string,
-  options: TracewayReactNativeOptions = {},
+  options?: TracewayReactNativeOptions,
+): void;
+export function init(
+  start: TracewayReactNativeOptions | string,
+  options?: TracewayReactNativeOptions,
 ): void {
-  if (client) return;
-  let started: TracewayReactNativeClient;
+  if (client) return debugLog("init() already ran; ignored until shutdown()");
+  let next: TracewayReactNativeClient | null = null;
   try {
-    started = new TracewayReactNativeClient(connectionString, options ?? {});
+    next = new TracewayReactNativeClient(start, options);
+    next.start();
+    client = next;
   } catch (error) {
-    if (!warned) {
-      warned = true;
-      contained(() =>
-        console.warn("Traceway: init() failed and the SDK is off:", error),
-      );
-    }
-    return;
+    // Undoes what a start that failed half-way installed.
+    void next?.shutdown().catch(() => undefined);
+    guarded("init", () =>
+      console.warn("Traceway: init() failed and the SDK is off:", error),
+    );
   }
-  client = started;
-
-  // If the apiUrl can't be parsed, continue — the instrumentations will
-  // just record every request including our own. Better than failing init.
-  contained(() => {
-    const { apiUrl } = parseConnectionString(connectionString);
-    const host = new URL(apiUrl).host;
-    setApiHost(host);
-    setXhrApiHost(host);
-  });
-
-  // Never let device-info collection block init.
-  if (started.captureDeviceInfo) {
-    contained(() => started.setDeviceAttributes(collectSyncDeviceInfo()));
-  }
-
-  contained(() => installGlobalHandlers(started));
-  if (started.captureNetwork) {
-    contained(() => installFetchInstrumentation(started));
-    contained(() => installXhrInstrumentation(started));
-  }
-  if (started.captureLogs) {
-    contained(() => installConsoleInstrumentation(started));
-  }
-}
-
-/**
- * Replace the auto-attached attribute map. The map is merged into every
- * subsequent capture's `attributes`, with per-call attributes winning on key
- * collision. Pass `{}` to clear.
- *
- * Use this to add app-level globals (`tenant`, `build_channel`, etc.) on top
- * of the device info collected at init.
- */
-export function setDeviceAttributes(
-  attributes: Record<string, string>,
-): void {
-  if (!client) return;
-  client.setDeviceAttributes(attributes);
-}
-
-/**
- * Attach a key/value attribute to every exception emitted from here on.
- * Persists in memory until removed. Layered above device attributes; per-call
- * exception attributes still win.
- */
-export function setAttribute(key: string, value: string): void {
-  if (!client) return;
-  client.setAttribute(key, value);
-}
-
-export function setAttributes(attrs: Record<string, string>): void {
-  if (!client) return;
-  client.setAttributes(attrs);
-}
-
-export function removeAttribute(key: string): void {
-  if (!client) return;
-  client.removeAttribute(key);
-}
-
-export function clearAttributes(): void {
-  if (!client) return;
-  client.clearAttributes();
 }
 
 export function captureException(
-  error: Error,
-  options?: { distributedTraceId?: string },
-): void {
-  if (!client) return;
-  client.addException({
-    traceId: null,
-    stackTrace: formatStackTrace(error),
-    recordedAt: nowISO(),
-    isMessage: false,
-    distributedTraceId: options?.distributedTraceId,
-  });
-}
-
-export function captureExceptionWithAttributes(
-  error: Error,
+  error: unknown,
   attributes?: Record<string, string>,
-  options?: { distributedTraceId?: string },
 ): void {
-  if (!client) return;
-  client.addException({
-    traceId: null,
-    stackTrace: formatStackTrace(error),
-    recordedAt: nowISO(),
-    attributes,
-    isMessage: false,
-    distributedTraceId: options?.distributedTraceId,
-  });
+  client?.captureException(error, attributes);
 }
 
-export function captureMessage(msg: string): void {
-  if (!client) return;
-  client.addException({
-    traceId: null,
-    stackTrace: msg,
-    recordedAt: nowISO(),
-    isMessage: true,
-  });
+/** @deprecated `captureException(error, attributes)` takes the attributes itself. */
+export function captureExceptionWithAttributes(
+  error: unknown,
+  attributes?: Record<string, string>,
+): void {
+  client?.captureException(error, attributes);
+}
+
+export function captureMessage(
+  message: string,
+  attributes?: Record<string, string>,
+): void {
+  client?.captureMessage(message, attributes);
 }
 
 /**
- * Records a custom user-defined breadcrumb. Use to log any app-level action
- * that should ride along with the next exception ("user_tapped_pay",
- * "cart_synced", etc.).
+ * Records a log line of the app's own (signal `console`), e.g. `log("cart restored", "info", { items: 3 })`. The
+ * console mode, sample rate and minimum severity apply to it as to the captured `console.*` lines.
  */
+export function log(
+  message: string,
+  level?: TracewayLogLevel,
+  attributes?: Record<string, string | number | boolean>,
+): void {
+  client?.log(message, level, attributes);
+}
+
+/** A breadcrumb shown next to the session's replay, e.g. `recordAction("cart", "item_added", { sku })`. */
 export function recordAction(
   category: string,
   name: string,
   data?: Record<string, unknown>,
 ): void {
-  if (!client) return;
-  client.recordAction(category, name, data);
+  client?.recordAction(category, name, data);
+}
+
+/** A named app event, e.g. `track("checkout_failed", { step: "payment" })`, which triggers can match. */
+export function track(
+  eventName: string,
+  attributes?: Record<string, string | number | boolean>,
+): void {
+  client?.track(eventName, attributes);
+}
+
+/** An observation of a metric of the app's own, e.g. `metric("checkout.duration", 840, { plan: "pro" })`. */
+export function metric(
+  name: string,
+  value: number,
+  dims?: Record<string, string | number | boolean>,
+): void {
+  client?.metric(name, value, dims);
+}
+
+/** Adds to a counter of the app's own, e.g. `count("cart.item_added")`. */
+export function count(
+  name: string,
+  n?: number,
+  dims?: Record<string, string | number | boolean>,
+): void {
+  client?.count(name, n, dims);
+}
+
+/** A dimension on every metric from now on; `null` removes it. Two keys at most: never a user id. */
+export function setMetricDimension(key: string, value: string | null): void {
+  client?.setMetricDimension(key, value);
 }
 
 /**
- * Records a navigation transition from one screen to another. Wire this into
- * your navigation library — see the "Logs & Actions" section in the README
- * for a react-navigation example.
+ * Reports that the app shows the screen `path`, e.g. `recordNavigation("/orders/42", "push", "/orders",
+ * "/orders/:id")`: wire it to your navigation library. `action` is how it got there (`push`, `replace`, `pop`,
+ * ...; default `push`), `from` the screen it left (default: the screen reported before) and `route` the route
+ * template, which names the screen. Issues, log lines, taps and the replay carry that screen until the next call.
  */
-export function recordNavigation(from: string, to: string): void {
-  if (!client) return;
-  recordNavigationOn(client, from, to);
+export function recordNavigation(
+  path: string,
+  action?: string,
+  from?: string,
+  route?: string,
+): void {
+  // 1.x took (from, to). Two arguments whose second is no way of getting to a screen are that call.
+  if (
+    arguments.length === 2 &&
+    typeof action === "string" &&
+    !NAVIGATION_ACTIONS.has(action.toLowerCase())
+  ) {
+    setupWarning(
+      'recordNavigation(from, to) is the 1.x form: use recordNavigation(to, "push", from)',
+    );
+    client?.recordNavigation(action, "push", path);
+    return;
+  }
+  client?.recordNavigation(path, action, from, route);
 }
 
+/** The ways of getting to a screen that navigation libraries name; anything else in second place is a screen. */
+const NAVIGATION_ACTIONS = new Set([
+  "push",
+  "pop",
+  "replace",
+  "remove",
+  "reset",
+  "navigate",
+  "back",
+  "forward",
+  "go_back",
+  "goback",
+  "pop_to_top",
+  "poptotop",
+  "present",
+  "dismiss",
+  "jump_to",
+  "jumpto",
+  "initial",
+  "tab",
+  "modal",
+]);
+
+/** Names the screen shown by its route template, e.g. `setRoute("/orders/:id")`; `null` takes the name off. */
+export function setRoute(template: string | null): void {
+  client?.setRoute(template);
+}
+
+/**
+ * The SDK's OpenTelemetry tracer, for spans of your own: they are exported to Traceway with the session id.
+ * `undefined` before `init()` and after `shutdown()`. It is never registered as a global tracer provider.
+ */
+export function tracer(): Tracer | undefined {
+  return client?.tracer();
+}
+
+/**
+ * Starts tracing one user action, e.g. `const checkout = startInteraction("checkout")`: requests started inside
+ * `checkout.run(() => …)` are its children; call `checkout.end()` when it is over.
+ */
+export function startInteraction(
+  name: string,
+  attributes?: Record<string, string | number | boolean>,
+): TracewayInteraction {
+  return (
+    guarded("startInteraction", () =>
+      client?.startInteraction(name, attributes),
+    ) ?? interactionOf()
+  );
+}
+
+/**
+ * Attaches a key/value attribute to every session and issue from here on (e.g. `setAttribute("user.id", "42")`).
+ * An open session is updated at once.
+ */
+export function setAttribute(key: string, value: string): void {
+  client?.setAttribute(key, value);
+}
+
+export function setAttributes(attrs: Record<string, string>): void {
+  client?.setAttributes(attrs);
+}
+
+export function removeAttribute(key: string): void {
+  client?.removeAttribute(key);
+}
+
+export function clearAttributes(): void {
+  client?.clearAttributes();
+}
+
+/** @deprecated Device attributes are part of every record's resource; this adds `attributes` like `setAttributes`. */
+export function setDeviceAttributes(attributes: Record<string, string>): void {
+  client?.setAttributes(attributes);
+}
+
+/** The id this installation of the app reports to Traceway's remote settings, or null before `init()`. */
+export function getInstanceId(): string | null {
+  return client?.instanceId ?? null;
+}
+
+export function currentSessionId(): string | null {
+  return client?.currentSessionId() ?? null;
+}
+
+/**
+ * Sends everything that is queued for sending, replay clips included. Buffered telemetry stays on the device.
+ * Resolves when the attempt is over, or after `timeoutMs`.
+ */
 export async function flush(timeoutMs?: number): Promise<void> {
   if (!client) return;
-  await client.flush(timeoutMs);
+  const done = client.flush().catch(() => undefined);
+  if (timeoutMs === undefined) return done;
+  await Promise.race([
+    done,
+    new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
+  ]);
+}
+
+/** Fetches this client's remote collection settings now instead of at the next poll. */
+export async function refreshConfig(): Promise<void> {
+  await client?.refreshConfig().catch(() => undefined);
+}
+
+/** Flushes, removes the instrumentations and stops recording. `init()` may be called again afterwards. */
+export async function shutdown(): Promise<void> {
+  const current = client;
+  client = null;
+  await current?.shutdown().catch(() => undefined);
 }

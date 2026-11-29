@@ -1,7 +1,7 @@
 {
   "name": "@tracewayapp/react-native",
   "version": "2.1.0",
-  "description": "Traceway React Native SDK — error tracking with last-10s session context for iOS, Android and Expo apps",
+  "description": "Traceway React Native SDK \u2014 OpenTelemetry logs, traces and metrics from JavaScript, session replay from the native Android and iOS recorders",
   "license": "MIT",
   "main": "./dist/index.js",
   "module": "./dist/index.mjs",
@@ -11,10 +11,20 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.mjs",
       "require": "./dist/index.js"
-    }
+    },
+    "./package.json": "./package.json",
+    "./app.plugin.js": "./app.plugin.js"
   },
   "files": [
-    "dist"
+    "dist",
+    "android",
+    "ios",
+    "TracewayReactNative.podspec",
+    "app.plugin.js",
+    "!android/build",
+    "!android/.gradle",
+    "!android/src/test",
+    "!ios/build"
   ],
   "publishConfig": {
     "access": "public"
@@ -25,12 +35,20 @@
     "test": "vitest run --project react-native --root ../.."
   },
   "dependencies": {
+    "@opentelemetry/api": "1.9.1",
+    "@opentelemetry/api-logs": "0.223.0",
+    "@opentelemetry/core": "2.12.0",
+    "@opentelemetry/otlp-transformer": "0.223.0",
+    "@opentelemetry/resources": "2.12.0",
+    "@opentelemetry/sdk-logs": "0.223.0",
+    "@opentelemetry/sdk-trace": "2.12.0",
     "@tracewayapp/core": "2.1.0",
+    "@tracewayapp/opamp": "2.1.0",
     "fflate": "^0.8.2"
   },
   "peerDependencies": {
     "react": ">=18.0.0",
-    "react-native": ">=0.72.0"
+    "react-native": ">=0.76.0"
   },
   "peerDependenciesMeta": {
     "react-native": {

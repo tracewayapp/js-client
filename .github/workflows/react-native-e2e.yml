@@ -1,0 +1,277 @@
+name: React Native end to end
+
+# The demo app of @tracewayapp/react-native on an Android emulator and an iOS Simulator, against a Traceway server
+# built and started on the runner: what the app shows and does has to arrive and play back
+# (packages/react-native/e2e). The SDK is installed from packed tarballs, as an app installs it. The native
+# recorders are the Traceway Android and iOS SDKs, as libraries: Android is built from a checkout of
+# traceway-android, iOS resolves the traceway-ios Swift package at the ref below. Nothing leaves the runner but
+# the artifact. Uses no secrets.
+on:
+  workflow_dispatch:
+    inputs:
+      platforms:
+        description: 'Devices to run on'
+        type: choice
+        options: [android+ios, android, ios]
+        default: android+ios
+      android_ref:
+        description: 'traceway-android branch, tag or commit; empty: the branch of this name, else main'
+        type: string
+        default: ''
+      ios_ref:
+        description: 'traceway-ios branch, tag or commit; empty: the branch of this name, else main'
+        type: string
+        default: ''
+      server_ref:
+        description: 'traceway (server) branch, tag or commit; empty: the branch of this name, else main'
+        type: string
+        default: ''
+  pull_request:
+    paths:
+      - 'packages/react-native/**'
+      - 'packages/frontend/src/otel/router.ts'
+      - 'packages/frontend/src/otel/events.ts'
+      - 'packages/frontend/src/persistence/otlp-json.ts'
+      - '.github/workflows/react-native-e2e.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: react-native-e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BRANCH: ${{ github.head_ref || github.ref_name }}
+
+jobs:
+  packages:
+    name: Build and pack the SDK
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      android_ref: ${{ steps.refs.outputs.android }}
+      ios_ref: ${{ steps.refs.outputs.ios }}
+      server_ref: ${{ steps.refs.outputs.server }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      # The sibling repositories at the ref asked for, else at the branch named like this one, else at main.
+      - id: refs
+        env:
+          ANDROID_REF: ${{ inputs.android_ref }}
+          IOS_REF: ${{ inputs.ios_ref }}
+          SERVER_REF: ${{ inputs.server_ref }}
+        run: |
+          pick() {
+            if [ -n "$2" ]; then echo "$2"; return; fi
+            if git ls-remote --exit-code --heads "https://github.com/tracewayapp/$1.git" "$BRANCH" > /dev/null 2>&1; then echo "$BRANCH"; else echo main; fi
+          }
+          {
+            echo "android=$(pick traceway-android "$ANDROID_REF")"
+            echo "ios=$(pick traceway-ios "$IOS_REF")"
+            echo "server=$(pick traceway "$SERVER_REF")"
+          } | tee -a "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - run: npm run build --workspace @tracewayapp/core --workspace @tracewayapp/opamp --workspace @tracewayapp/react-native
+      - run: npx vitest run --project react-native --project opamp
+      - name: Pack
+        run: |
+          mkdir -p tarballs
+          for name in core opamp react-native; do (cd packages/$name && npm pack --pack-destination ../../tarballs); done
+          ls -la tarballs
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: sdk-tarballs
+          path: tarballs
+          retention-days: 7
+          if-no-files-found: error
+
+  android:
+    name: Android emulator
+    needs: packages
+    if: github.event_name == 'pull_request' || contains(inputs.platforms, 'android')
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7.0.1
+        with:
+          repository: tracewayapp/traceway
+          ref: ${{ needs.packages.outputs.server_ref }}
+          path: traceway
+          persist-credentials: false
+      - uses: actions/checkout@v7.0.1
+        with:
+          repository: tracewayapp/traceway-android
+          ref: ${{ needs.packages.outputs.android_ref }}
+          path: traceway-android
+          persist-credentials: false
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: '24'
+          cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: traceway/examples/devtesting-embedded/go.mod
+          cache-dependency-path: traceway/examples/devtesting-embedded/go.sum
+      - uses: gradle/actions/setup-gradle@v4
+      - run: npm ci
+      - uses: actions/download-artifact@v4
+        with:
+          name: sdk-tarballs
+          path: tarballs
+      - name: Enable KVM for the emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Start the Traceway server and the fixture server
+        run: packages/react-native/e2e/ci/start-server.sh traceway "$RUNNER_TEMP/e2e"
+      - name: Prepare the app
+        run: packages/react-native/e2e/ci/prepare-app.sh "$GITHUB_WORKSPACE" tarballs "$RUNNER_TEMP/app"
+      - name: Build the release APK
+        working-directory: ${{ runner.temp }}/app
+        env:
+          TRACEWAY_ANDROID_DIR: ${{ github.workspace }}/traceway-android
+          TRACEWAY_ALLOW_HTTP: '1'
+        run: |
+          source "$RUNNER_TEMP/e2e/env.sh"
+          # With the server's rule the app streams because the server says so; without one it streams by itself.
+          if [ "$E2E_RULE" != 1 ]; then export TRACEWAY_RECORD_ALL=1; fi
+          export TRACEWAY_URL="http://10.0.2.2:$TRACEWAY_PORT" TRACEWAY_DEMO_FIXTURE_URL="http://10.0.2.2:$FIXTURE_PORT" TRACEWAY_E2E_RUN="$E2E_RUN"
+          npx expo prebuild --platform android --no-install
+          cd android
+          ./gradlew :app:assembleRelease -PreactNativeArchitectures=x86_64 --no-daemon
+          cp app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/e2e/app.apk"
+      - name: Install Maestro and Chromium
+        run: |
+          curl -fsSL "https://get.maestro.mobile.dev" | bash
+          npx --no-install playwright install --with-deps chromium
+      - name: Run the journey on the emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          target: google_apis
+          profile: pixel_6
+          disable-animations: false
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot
+          script: packages/react-native/e2e/ci/run-device.sh android "$RUNNER_TEMP/e2e" "$RUNNER_TEMP/e2e/app.apk"
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo '### React Native end to end: Android'
+            echo '```'
+            node -e 'const r=require(process.argv[1]); for (const c of r.checks) console.log(c.result.toUpperCase().padEnd(4), c.id.padEnd(6), c.title, c.detail ? "— "+c.detail : ""); console.log(`\n${r.passed} passed, ${r.failed} failed, ${r.skipped} skipped`)' "$RUNNER_TEMP/e2e/report.json" || echo 'no report'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7.0.2
+        if: always()
+        with:
+          name: react-native-e2e-android
+          path: |
+            ${{ runner.temp }}/e2e
+            !${{ runner.temp }}/e2e/traceway-server
+            !${{ runner.temp }}/e2e/app.apk
+          retention-days: 14
+          if-no-files-found: warn
+
+  ios:
+    name: iOS Simulator
+    needs: packages
+    if: github.event_name == 'pull_request' || contains(inputs.platforms, 'ios')
+    # The iOS SDK needs Xcode 26.4 (Swift 6.3), as in its own workflows.
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+      - uses: actions/checkout@v7.0.1
+        with:
+          repository: tracewayapp/traceway
+          ref: ${{ needs.packages.outputs.server_ref }}
+          path: traceway
+          persist-credentials: false
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: '24'
+          cache: npm
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: traceway/examples/devtesting-embedded/go.mod
+          cache-dependency-path: traceway/examples/devtesting-embedded/go.sum
+      - run: npm ci
+      - uses: actions/download-artifact@v4
+        with:
+          name: sdk-tarballs
+          path: tarballs
+      - name: Start the Traceway server and the fixture server
+        run: packages/react-native/e2e/ci/start-server.sh traceway "$RUNNER_TEMP/e2e"
+      - name: Prepare the app
+        run: packages/react-native/e2e/ci/prepare-app.sh "$GITHUB_WORKSPACE" tarballs "$RUNNER_TEMP/app"
+      - name: Build the app for the Simulator
+        working-directory: ${{ runner.temp }}/app
+        env:
+          TRACEWAY_ALLOW_HTTP: '1'
+          # The traceway-ios Swift package the pod depends on, at the ref under test (read by pod install).
+          TRACEWAY_IOS_REF: ${{ needs.packages.outputs.ios_ref }}
+        run: |
+          source "$RUNNER_TEMP/e2e/env.sh"
+          if [ "$E2E_RULE" != 1 ]; then export TRACEWAY_RECORD_ALL=1; fi
+          export TRACEWAY_URL="http://127.0.0.1:$TRACEWAY_PORT" TRACEWAY_DEMO_FIXTURE_URL="http://127.0.0.1:$FIXTURE_PORT" TRACEWAY_E2E_RUN="$E2E_RUN"
+          npx expo prebuild --platform ios
+          workspace=$(ls -d ios/*.xcworkspace | head -1)
+          scheme=$(basename "$workspace" .xcworkspace)
+          set -o pipefail
+          xcodebuild -workspace "$workspace" -scheme "$scheme" -configuration Release -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' -derivedDataPath "$RUNNER_TEMP/derived" \
+            CODE_SIGNING_ALLOWED=NO ONLY_ACTIVE_ARCH=YES ARCHS="$(uname -m)" build | tee "$RUNNER_TEMP/e2e/xcodebuild.log" | tail -n 60
+          app=$(ls -d "$RUNNER_TEMP"/derived/Build/Products/Release-iphonesimulator/*.app | head -1)
+          cp -R "$app" "$RUNNER_TEMP/e2e/app.app"
+      - name: Install Maestro and Chromium
+        run: |
+          curl -fsSL "https://get.maestro.mobile.dev" | bash
+          npx --no-install playwright install chromium
+      - name: Boot a Simulator
+        run: |
+          device=$(xcrun simctl list devices available -j | node -e 'let s="";process.stdin.on("data",(d)=>s+=d).on("end",()=>{const all=Object.entries(JSON.parse(s).devices).filter(([k])=>k.includes("iOS")).sort().reverse().flatMap(([,v])=>v);const d=all.find((x)=>/^iPhone 1[5-9]( |$)/.test(x.name))||all.find((x)=>x.name.startsWith("iPhone"));console.log(d.udid)})')
+          xcrun simctl boot "$device"
+          xcrun simctl bootstatus "$device" -b
+      - name: Run the journey on the Simulator
+        run: packages/react-native/e2e/ci/run-device.sh ios "$RUNNER_TEMP/e2e" "$RUNNER_TEMP/e2e/app.app"
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo '### React Native end to end: iOS'
+            echo '```'
+            node -e 'const r=require(process.argv[1]); for (const c of r.checks) console.log(c.result.toUpperCase().padEnd(4), c.id.padEnd(6), c.title, c.detail ? "— "+c.detail : ""); console.log(`\n${r.passed} passed, ${r.failed} failed, ${r.skipped} skipped`)' "$RUNNER_TEMP/e2e/report.json" || echo 'no report'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7.0.2
+        if: always()
+        with:
+          name: react-native-e2e-ios
+          path: |
+            ${{ runner.temp }}/e2e
+            !${{ runner.temp }}/e2e/traceway-server
+            !${{ runner.temp }}/e2e/app.app
+          retention-days: 14
+          if-no-files-found: warn

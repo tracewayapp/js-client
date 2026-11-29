@@ -10,3 +10,5 @@ web-build/
 *.orig.*
 .env
 .env.local
+android/
+ios/
