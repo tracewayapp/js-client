@@ -26,7 +26,22 @@ const get = (url) =>
   });
 
 const traceway = await import("@tracewayapp/react-native");
-const { emitNative, pendingUploads } = await import("react-native");
+const { emitNative, pendingUploads, Platform } = await import("react-native");
+
+// What React Native's Android networking does with a request body: text that says it is gzipped is compressed
+// there, and a binary body loses the header.
+if (Platform.OS === "android") {
+  const { gzipSync } = await import("node:zlib");
+  const plain = globalThis.fetch;
+  globalThis.fetch = (url, init = {}) => {
+    const headers = { ...init.headers };
+    const name = Object.keys(headers).find((key) => key.toLowerCase() === "content-encoding");
+    if (!name || headers[name] !== "gzip") return plain(url, init);
+    if (typeof init.body === "string") return plain(url, { ...init, headers, body: gzipSync(init.body) });
+    delete headers[name];
+    return plain(url, { ...init, headers });
+  };
+}
 
 traceway.init({
   token: args.token,

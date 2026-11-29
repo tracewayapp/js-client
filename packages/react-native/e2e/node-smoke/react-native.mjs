@@ -73,10 +73,13 @@ function frame(texts, at) {
 
 const SCREENS = ["Traceway Shop", "Browse the catalog", "Catalog", "Product 1", "Buy now", "Checkout", "Card number", "Confirm payment"];
 
+// The recorder uploads from native code, not through React Native's networking, which run.mjs stands in for.
+const nativeFetch = globalThis.fetch;
+
 function upload(segment) {
   if (!recorder) return Promise.resolve(false);
   const body = gzipSync(JSON.stringify({ segments: [segment] }));
-  const sent = fetch(recorder.url, {
+  const sent = nativeFetch(recorder.url, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${recorder.token}`,

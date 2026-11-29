@@ -421,7 +421,9 @@ at import time.
   synchronous part of the callback; a stack of running interaction spans gives request spans their parent.
 - `session/session-manager.ts`: the mobile rules (Android's `SessionManager`): inactivity is counted while the app
   is in the background; in the foreground the 30 s check counts as activity.
-- `otel/transport.ts`: OTLP/HTTP JSON over `fetch`, gzipped with fflate, one request at a time per endpoint, retried
+- `otel/transport.ts`: OTLP/HTTP JSON over `fetch`, gzipped (with fflate on iOS; on Android React Native's networking
+  compresses a text body that says `Content-Encoding: gzip` and takes that header off a binary one, so there it is
+  handed the text), one request at a time per endpoint, retried
   after 5/30/120 s, 50 requests kept in memory. There is no outbox on disk.
 - `otel/binary-fetch.ts`: the OpAMP exchange over `XMLHttpRequest` with `responseType = "arraybuffer"`, because
   `Response.arrayBuffer()` is not there on every React Native version.
