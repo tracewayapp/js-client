@@ -895,9 +895,12 @@ export class TracewayReactNativeClient {
       if (session) this.emitSessionEvent(EVENT_SESSION_UPDATE, session);
     });
     guarded("shutdown", () => this.sessions.stop());
+    // Before anything is awaited: the process has one native recorder. Stopped after the flush, it would be the
+    // one a client started in the meantime (`shutdown(); init()`) has taken over, which then records nothing.
+    // The native side sends what the recorder holds, or keeps it for the next start, by itself.
+    guarded("shutdown", () => this.replay.stop());
     await this.flush().catch(() => undefined);
     guarded("shutdown", () => this.metrics.stop());
-    guarded("shutdown", () => this.replay.stop());
     await Promise.all([
       this.loggerProvider?.shutdown().catch(() => undefined),
       this.tracerProvider?.shutdown().catch(() => undefined),

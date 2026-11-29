@@ -1,12 +1,18 @@
 import { vi, type Mock } from "vitest";
 import { NativeModules } from "./react-native-stub";
 
-/** The native module as the SDK sees it, with every call recorded. */
+/**
+ * The native module as the SDK sees it, with every call recorded. `engine.running` is the one recorder of the
+ * process, as on Android and iOS: `replayStart` answers true when it already runs, and `replayStop` stops it
+ * whoever started it.
+ */
 export function installFakeNative(overrides: Record<string, unknown> = {}): {
   native: Record<string, Mock>;
   storage: Map<string, string>;
+  engine: { running: boolean };
 } {
   const storage = new Map<string, string>();
+  const engine = { running: false };
   const native = {
     getConstants: vi.fn(() => ({
       nativeSdkVersion: "2.1.0",
@@ -27,7 +33,7 @@ export function installFakeNative(overrides: Record<string, unknown> = {}): {
       if (value === null) storage.delete(key);
       else storage.set(key, value);
     }),
-    replayStart: vi.fn(async () => true),
+    replayStart: vi.fn(async () => (engine.running = true)),
     replayApply: vi.fn(),
     replaySetSession: vi.fn(),
     replayFlush: vi.fn(async () => true),
@@ -39,13 +45,15 @@ export function installFakeNative(overrides: Record<string, unknown> = {}): {
       "traceway.replay.failed_segments": 0,
     })),
     replayDrain: vi.fn(async () => true),
-    replayStop: vi.fn(),
+    replayStop: vi.fn(() => {
+      engine.running = false;
+    }),
     addListener: vi.fn(),
     removeListeners: vi.fn(),
     ...overrides,
   } as Record<string, Mock>;
   NativeModules.TracewayReactNative = native;
-  return { native, storage };
+  return { native, storage, engine };
 }
 
 /** Lets promise callbacks that are already queued run. */

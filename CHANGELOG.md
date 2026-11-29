@@ -322,6 +322,10 @@ Fixes:
 - A trigger whose `emit` action emits the event the trigger itself matches stops after four rounds, as in the
   browser. It recursed until the stack overflowed: one tracked event became several hundred records, each with a
   write to native storage.
+- `shutdown()` followed by `init()` without awaiting it (a logout, a consent change) no longer leaves the app
+  without replay until it restarts: the old client stopped the native recorder after its last flush, by which time
+  it was the one the new client had started. The recorder is now stopped before `shutdown()` first waits; the
+  native SDK sends what it holds, or keeps it for the next start.
 - `@tracewayapp/opamp`: the wire codec no longer needs `TextEncoder`/`TextDecoder` (Hermes got `TextDecoder` late);
   `utf8Encode` and `utf8Decode` are exported.
 
