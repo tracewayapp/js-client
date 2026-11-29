@@ -144,6 +144,33 @@ describe("OpampHttpClient", () => {
     opamp.stop();
   });
 
+  it("a server that keeps asking for full state, or keeps offering another config, is not polled without a pause", async () => {
+    let turn = 0;
+    for (const answer of [
+      () => serverToAgent({ flags: 1 }),
+      // A config whose hash differs on every poll.
+      () => serverToAgent({ config: "{}", hash: [++turn % 251, turn >> 8] }),
+    ]) {
+      requests = [];
+      const { opamp } = client({
+        fetchImpl: async () => {
+          requests.push({ body: "", headers: {} });
+          // Stops the test, not the client, should the polls never pause.
+          if (requests.length > 200) opamp.stop();
+          return reply(200, answer());
+        },
+      });
+      opamp.start();
+      await vi.advanceTimersByTimeAsync(1_000);
+      // The first poll and two more at once; the next waits for the heartbeat.
+      expect(requests.length).toBeLessThanOrEqual(3);
+      await vi.advanceTimersByTimeAsync(300_000);
+      expect(requests.length).toBeGreaterThan(3);
+      expect(requests.length).toBeLessThanOrEqual(6);
+      opamp.stop();
+    }
+  });
+
   it("honours Retry-After and stops on 401", async () => {
     responses.push(reply(503, undefined, { "Retry-After": "90" }));
     const { opamp } = client();

@@ -54,6 +54,8 @@ export interface OpampClientOptions {
 const MIN_POLL_INTERVAL_MS = 30_000;
 const MAX_BACKOFF_MS = 30 * 60_000;
 const FIRST_BACKOFF_MS = 30_000;
+/** A poll the server's answer asks for at once: reporting an applied config, then its full state. */
+const MAX_IMMEDIATE_POLLS = 2;
 
 export function uuidString(bytes: Uint8Array): string {
   const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join(
@@ -86,6 +88,8 @@ export class OpampHttpClient {
   private inFlight: Promise<void> | null = null;
   private stopped = true;
   private lastPollAt = 0;
+  /** Polls made at once since the last one that waited for the interval. */
+  private immediatePolls = 0;
   private readonly fetchImpl: typeof fetch;
 
   constructor(private readonly options: OpampClientOptions) {
@@ -298,13 +302,17 @@ export class OpampHttpClient {
     }
     // The server answers a poll it cannot evaluate with ReportFullState; this client always sends its full state,
     // so it only needs to poll again. A freshly applied config is reported straight away for the same reason.
+    // Twice in a row at most: a server that asks every time, or offers a config with another hash every time,
+    // would otherwise be polled as fast as it answers, by every client.
     if (
-      reportNow ||
-      (message.flags & ServerToAgentFlags.ReportFullState) !== 0
+      (reportNow ||
+        (message.flags & ServerToAgentFlags.ReportFullState) !== 0) &&
+      this.immediatePolls++ < MAX_IMMEDIATE_POLLS
     ) {
       this.schedule(0);
       return;
     }
+    this.immediatePolls = 0;
     this.schedule(this.intervalMs);
   }
 
