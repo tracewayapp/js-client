@@ -255,6 +255,12 @@ Fixes:
   reload; an exception before `load` kept `traceway.replay.status: "requested"` and its trigger's event was not
   recorded; a dashboard capture with replay pending at start became an unhandled promise rejection, which the SDK
   reported as an error of the page. The SDK now leaves the first snapshot to rrweb in that window.
+- An upload that is never answered (a stalled connection, a proxy that holds the request) no longer stops its
+  sender for the life of the tab. A replay upload is given up after 30 seconds and retried by the usual rules;
+  before, no later segment was uploaded. A metrics upload and a stored batch (the outbox, which also held its
+  cross-tab lock) are given up after 10 seconds, as the OTLP exporters already were. `flush()` and `shutdown()`
+  waited on all three and never resolved. A replay body that `CompressionStream` does not finish within 5 seconds
+  is compressed in JavaScript. Requests of a closing page (keepalive) are unchanged.
 
 ### React Native (`@tracewayapp/react-native`): OpenTelemetry from JavaScript, session replay from the native SDKs
 

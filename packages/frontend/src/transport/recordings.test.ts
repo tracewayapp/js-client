@@ -11,6 +11,7 @@ function response(
 
 afterEach(() => {
   vi.useRealTimers();
+  vi.unstubAllGlobals();
 });
 
 describe("RecordingsTransport", () => {
@@ -103,6 +104,72 @@ describe("RecordingsTransport", () => {
     expect(rejected).toHaveBeenCalledTimes(1);
     expect(other.pending()).toBe(0);
     expect(other.failedSegments).toBe(1);
+  });
+
+  it("gives up a request that is never answered, tries it again and goes on with the queue (js-r7)", async () => {
+    vi.useFakeTimers();
+    const posted: number[] = [];
+    let aborted = false;
+    const fetchImpl = vi.fn((_url: unknown, init?: RequestInit) => {
+      posted.push(JSON.parse(strFromU8(gunzipSync(init!.body as Uint8Array))).segments[0].segmentIndex);
+      // The first request reaches a server, or a proxy, that holds it without answering.
+      if (posted.length > 1) return Promise.resolve(response(200));
+      init!.signal?.addEventListener("abort", () => { aborted = true; });
+      return new Promise<Response>(() => {});
+    });
+    const transport = new RecordingsTransport("u", "t", fetchImpl as unknown as typeof fetch, undefined, undefined, async () => null);
+    transport.send([{ sessionId: "s", segmentIndex: 0, events: [{ type: 2 }] }]);
+    await vi.advanceTimersByTimeAsync(29_000);
+    transport.send([{ sessionId: "s", segmentIndex: 1, events: [{ type: 2 }] }]);
+    expect(posted).toEqual([0]);
+    // 30 seconds without an answer, then the first retry delay.
+    await vi.advanceTimersByTimeAsync(1_000 + 5_000);
+    expect(aborted).toBe(true);
+    expect(posted).toEqual([0, 0, 1]);
+    let flushed = false;
+    void transport.flush().then(() => { flushed = true; });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(flushed).toBe(true);
+    expect(transport.pending()).toBe(0);
+    expect(transport.failedSegments).toBe(0);
+  });
+
+  it("flush() resolves while a request is never answered (js-r7)", async () => {
+    vi.useFakeTimers();
+    const transport = new RecordingsTransport("u", "t", (() => new Promise<Response>(() => {})) as typeof fetch, undefined, undefined, async () => null);
+    transport.send([{ sessionId: "s", segmentIndex: 0, events: [{ type: 2 }] }]);
+    let flushed = false;
+    void transport.flush().then(() => { flushed = true; });
+    await vi.advanceTimersByTimeAsync(29_000);
+    expect(flushed).toBe(false);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(flushed).toBe(true);
+    // Kept for its retries.
+    expect(transport.pending()).toBe(1);
+    transport.discard();
+  });
+
+  it("a CompressionStream that never finishes: the body is compressed here after 5 seconds (js-r7)", async () => {
+    vi.useFakeTimers();
+    // jsdom's Blob has no stream(); a browser's has.
+    vi.stubGlobal("Blob", (await import("node:buffer")).Blob);
+    vi.stubGlobal("CompressionStream", class {
+      readable = new ReadableStream();
+      writable = new WritableStream();
+    });
+    const bodies: string[] = [];
+    const fetchImpl = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      bodies.push(strFromU8(gunzipSync(init!.body as Uint8Array)));
+      return response(200);
+    });
+    // The Worker gave up (its own 10 seconds), so the main thread's CompressionStream is next.
+    const transport = new RecordingsTransport("u", "t", fetchImpl, undefined, undefined, async () => null);
+    transport.send([{ sessionId: "s", segmentIndex: 7, events: [{ type: 2 }] }]);
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(bodies).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(bodies).toHaveLength(1);
+    expect(JSON.parse(bodies[0]!).segments[0].segmentIndex).toBe(7);
   });
 
   it("uses keepalive while the page unloads, within the browser's budget", () => {

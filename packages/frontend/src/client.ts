@@ -114,7 +114,7 @@ import { ReplayController } from "./replay/replay-controller.js";
 import type { SessionInfo } from "./session/session-manager.js";
 import { SessionManager } from "./session/session-manager.js";
 import { RecordingsTransport } from "./transport/recordings.js";
-import { BodyEncoder, OtlpFetchTransport } from "./transport/otlp-fetch.js";
+import { BodyEncoder, fetchWithin, OtlpFetchTransport } from "./transport/otlp-fetch.js";
 import { MetricsRecorder } from "./otel/metrics-recorder.js";
 import { findRoute } from "./otel/route-detect.js";
 import { TelemetryPersistence } from "./persistence/telemetry-persistence.js";
@@ -1408,8 +1408,8 @@ export class TracewayFrontendClient {
   /** One attempt; the recorder decides what a failure means. Resolves with the status, 0 without an answer. */
   private sendMetrics(body: string, keepalive: boolean): Promise<number> {
     if (typeof fetch === "undefined") return Promise.resolve(400);
-    const post = (sent: BodyInit, gzip: boolean) =>
-      fetch(this.endpoints.metrics, {
+    const post = (sent: BodyInit, gzip: boolean) => {
+      const init: RequestInit = {
         method: "POST",
         headers: {
           ...this.telemetryHeaders("metrics"),
@@ -1418,10 +1418,18 @@ export class TracewayFrontendClient {
         },
         body: sent,
         keepalive,
-      }).then(
+      };
+      // A closing page's request is left to the browser; any other is given up when it is not answered in time,
+      // which the recorder takes as a failed upload.
+      return (
+        keepalive
+          ? fetch(this.endpoints.metrics, init)
+          : fetchWithin(fetch, this.endpoints.metrics, init)
+      ).then(
         (response) => response.status,
         () => 0,
       );
+    };
     // A closing page's upload starts in this task.
     if (keepalive || !this.toTraceway("metrics")) return post(body, false);
     return this.encoder
@@ -1541,7 +1549,9 @@ export class TracewayFrontendClient {
         tracewayOnly || this.toTraceway(kind)
           ? await this.encoder.encode(body)
           : { body, gzip: false };
-      const response = await fetch(
+      // Not answered in time counts as not sent: the outbox must not hold its lock, or `flush()`, for good.
+      const response = await fetchWithin(
+        fetch,
         tracewayOnly
           ? `${this.endpoints.base}/api/otel/v1/logs`
           : kind === "logs"

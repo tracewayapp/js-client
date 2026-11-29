@@ -401,6 +401,31 @@ describe("TracewayFrontendClient", () => {
     },
   );
 
+  it("a stored batch whose upload is never answered is given up after 10 seconds, to be tried again (js-r7)", async () => {
+    start();
+    vi.useFakeTimers();
+    let aborted = false;
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation((_url, init) => {
+      init?.signal?.addEventListener("abort", () => { aborted = true; });
+      return new Promise<Response>(() => {});
+    });
+    try {
+      const body = JSON.stringify({ resourceLogs: [{ scopeLogs: [{ logRecords: [{ eventName: "exception" }] }] }] });
+      let result: string | undefined;
+      void client["sendOtlpJson"]("logs", body).then((sent) => { result = sent; });
+      await vi.advanceTimersByTimeAsync(9_000);
+      expect(fetchMock).toHaveBeenCalledOnce();
+      expect(result).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1_000);
+      // What the outbox waits for before it releases its lock and schedules the next attempt.
+      expect(result).toBe("retry");
+      expect(aborted).toBe(true);
+    } finally {
+      fetchMock.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it("streams exceptions with their id, session and context", async () => {
     start({ attributes: { tenant: "acme" } });
     client.setAttribute("user.id", "u-1");

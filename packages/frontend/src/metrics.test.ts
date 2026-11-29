@@ -280,6 +280,37 @@ describe("device metrics", () => {
     expect(metrics["Not A Name"]).toBeUndefined();
   });
 
+  it("flush() resolves when the metrics upload is never answered (js-r7)", async () => {
+    start();
+    // Nothing waiting: flush() resolves on these timers.
+    vi.useFakeTimers();
+    try {
+      await client.flush();
+      const before = payloads().length;
+      let abortedAfterMs = -1;
+      const t0 = Date.now();
+      fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+        if (url !== METRICS_URL) return Promise.resolve(new Response("{}", { status }));
+        init?.signal?.addEventListener("abort", () => { abortedAfterMs = Date.now() - t0; });
+        return new Promise<Response>(() => {});
+      });
+      client.count("cart.item_added", 3);
+      let flushed = false;
+      void client.flush().then(() => { flushed = true; });
+      await vi.advanceTimersByTimeAsync(9_000);
+      expect(payloads()).toHaveLength(before + 1);
+      expect(flushed).toBe(false);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(flushed).toBe(true);
+      expect(abortedAfterMs).toBe(10_000);
+      // Not answered: kept for the one resend, as after a failed upload.
+      expect(pendingStored().length).toBeGreaterThan(0);
+    } finally {
+      fetchMock.mockImplementation(async () => new Response("{}", { status }));
+      vi.useRealTimers();
+    }
+  });
+
   it("sends nothing when the page, a rule or the plan turns metrics off", async () => {
     start({ captureMetrics: false });
     longFrame(100);

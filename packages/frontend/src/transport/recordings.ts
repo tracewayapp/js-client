@@ -1,5 +1,6 @@
 import { gzipSync, strToU8 } from "fflate";
 import { gzipStream, offThread } from "../replay/off-thread.js";
+import { fetchWithin, GZIP_TIMEOUT_MS, within } from "./otlp-fetch.js";
 
 export interface RecordingSegment {
   /** The `traceway.exception.id` of the exception this segment is a clip of. */
@@ -32,6 +33,8 @@ const KEEPALIVE_BUDGET_BYTES = 44 * 1024;
  */
 const KEEPALIVE_MAX_INPUT_CHARS = KEEPALIVE_BUDGET_BYTES * 24;
 const RETRY_DELAYS_MS = [5_000, 30_000, 120_000];
+/** How long an upload may go unanswered before it counts as failed and is retried: segments are large bodies. */
+const UPLOAD_TIMEOUT_MS = 30_000;
 const PERMANENT_FAILURES = new Set([400, 401, 403, 404, 413, 422]);
 
 /**
@@ -222,7 +225,7 @@ export class RecordingsTransport {
       // Done here instead.
     }
     try {
-      return await gzipStream(text);
+      return await within(gzipStream(text), GZIP_TIMEOUT_MS);
     } catch {
       // Then in JavaScript.
     }
@@ -234,7 +237,7 @@ export class RecordingsTransport {
   }
 
   private request(body: Uint8Array, keepalive: boolean): Promise<Response> {
-    return this.fetchImpl(this.url, {
+    const init: RequestInit = {
       method: "POST",
       keepalive,
       headers: {
@@ -243,6 +246,10 @@ export class RecordingsTransport {
         Authorization: `Bearer ${this.token}`,
       },
       body: body as BodyInit,
-    });
+    };
+    // A closing page's request is left to the browser: nothing waits for it, and no timer may run again.
+    return keepalive
+      ? this.fetchImpl(this.url, init)
+      : fetchWithin(this.fetchImpl, this.url, init, UPLOAD_TIMEOUT_MS);
   }
 }
