@@ -109,6 +109,17 @@ describe("OtlpFetchTransport", () => {
     await expect(sent).resolves.toEqual({ status: "success" });
   });
 
+  it("sends a body uncompressed after 5 seconds of a compression that does not finish", async () => {
+    vi.useFakeTimers();
+    const transport = new OtlpFetchTransport("u", HEADERS, new BodyEncoder(() => new Promise(() => {})));
+    const sent = transport.send(body(20_000), 10_000);
+    await vi.advanceTimersByTimeAsync(4_900);
+    expect(posts).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(200);
+    await expect(sent).resolves.toEqual({ status: "success" });
+    expect(posts[0]!.headers).toEqual(HEADERS);
+  });
+
   it("sends a body uncompressed when the browser cannot compress it", async () => {
     const transport = new OtlpFetchTransport("u", HEADERS, new BodyEncoder(async () => {
       throw new Error("no CompressionStream here");

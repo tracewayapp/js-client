@@ -2,6 +2,8 @@ import { gzipStream } from "../replay/off-thread.js";
 
 /** A smaller body is sent as it is. */
 const MIN_GZIP_CHARS = 1024;
+/** How long a body may take to compress before it is sent as it is. */
+const GZIP_TIMEOUT_MS = 5_000;
 
 /**
  * Gzips what the SDK uploads to Traceway as OTLP JSON (logs, spans, metrics), which compresses five to twenty
@@ -39,7 +41,9 @@ export class BodyEncoder {
     let leave!: () => void;
     const hidden = new Promise<null>((resolve) => (leave = () => resolve(null)));
     this.waiting.add(leave);
+    const timer = setTimeout(leave, GZIP_TIMEOUT_MS);
     const body = await Promise.race([this.compress(data).catch(() => null), hidden]);
+    clearTimeout(timer);
     this.waiting.delete(leave);
     return body ? { body, gzip: true } : { body: data, gzip: false };
   }
