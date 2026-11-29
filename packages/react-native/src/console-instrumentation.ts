@@ -1,5 +1,6 @@
 import type { TracewayReactNativeClient } from "./client.js";
 import type { LogEvent } from "@tracewayapp/core";
+import { consoleText } from "@tracewayapp/core";
 
 const METHODS: Array<{ name: keyof Console; level: LogEvent["level"] }> = [
   { name: "debug", level: "debug" },
@@ -8,20 +9,6 @@ const METHODS: Array<{ name: keyof Console; level: LogEvent["level"] }> = [
   { name: "warn", level: "warn" },
   { name: "error", level: "error" },
 ];
-
-function stringifyArg(arg: unknown): string {
-  if (typeof arg === "string") return arg;
-  if (arg instanceof Error) return arg.stack ?? arg.message;
-  if (arg === null || arg === undefined) return String(arg);
-  if (typeof arg === "object") {
-    try {
-      return JSON.stringify(arg);
-    } catch {
-      return Object.prototype.toString.call(arg);
-    }
-  }
-  return String(arg);
-}
 
 /**
  * Mirrors `console.{debug,log,info,warn,error}` calls into the client's log
@@ -42,8 +29,9 @@ export function installConsoleInstrumentation(
     (console as unknown as Record<string, unknown>)[name as string] =
       function (...args: unknown[]) {
         try {
-          const message = args.map(stringifyArg).join(" ");
-          client.recordLog(level, message);
+          // Runs inside the app's console call: reads data properties only (no getter, no `toJSON`), a thousand
+          // values and 16,384 characters at most.
+          client.recordLog(level, consoleText(args));
         } catch {
           // Never let log capture break the host app.
         }

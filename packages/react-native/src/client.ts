@@ -36,6 +36,13 @@ function computeRecordingAnchors(
   };
 }
 
+/** The longest wait between two tries of an upload that keeps failing. */
+const MAX_RETRY_DELAY_MS = 300_000;
+/** Errors kept while uploads fail; the oldest are dropped first. Each carries up to 200 logs and 200 actions. */
+const MAX_PENDING_EXCEPTIONS = 100;
+/** The token was refused, or the server has no such endpoint: no later upload can succeed. */
+const STOP_STATUSES = [401, 403, 404];
+
 export const DEFAULT_IGNORE_PATTERNS: Array<string | RegExp> = [
   "Network request failed",
   "Failed to fetch",
@@ -51,6 +58,10 @@ export const DEFAULT_IGNORE_PATTERNS: Array<string | RegExp> = [
 export interface TracewayReactNativeOptions {
   debug?: boolean;
   debounceMs?: number;
+  /**
+   * Wait before the first retry of a failed upload, in milliseconds. It doubles with every failure in a row, up
+   * to 5 minutes, and starts over after an upload that went through. Default 10000.
+   */
   retryDelayMs?: number;
   version?: string;
   ignoreErrors?: Array<string | RegExp>;
@@ -102,6 +113,10 @@ export class TracewayReactNativeClient {
   private isSyncing = false;
   private debounceTimer: ReturnType<typeof setTimeout> | null = null;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  /** The wait before the next retry: `retryDelayMs`, doubled by every failure since the last success. */
+  private nextRetryDelayMs: number;
+  /** Set for good by a 401, 403 or 404: nothing is queued or sent any more. */
+  private stopped = false;
 
   private ignoreErrors: Array<string | RegExp>;
   private beforeCapture:
@@ -130,6 +145,7 @@ export class TracewayReactNativeClient {
     this.debug = options.debug ?? false;
     this.debounceMs = options.debounceMs ?? 1500;
     this.retryDelayMs = options.retryDelayMs ?? 10000;
+    this.nextRetryDelayMs = this.retryDelayMs;
     this.version = options.version ?? "";
     this.ignoreErrors = options.ignoreErrors ?? DEFAULT_IGNORE_PATTERNS;
     this.beforeCapture = options.beforeCapture ?? null;
@@ -289,6 +305,7 @@ export class TracewayReactNativeClient {
   }
 
   addException(exception: ExceptionStackTrace): void {
+    if (this.stopped) return;
     if (this.shouldIgnore(exception)) {
       if (this.debug) {
         console.debug(
@@ -332,7 +349,25 @@ export class TracewayReactNativeClient {
     }
 
     this.pendingExceptions.push(exception);
+    this.trimPending();
     this.scheduleSync();
+  }
+
+  /** Keeps the newest errors, and the recordings that belong to them. */
+  private trimPending(): void {
+    const excess = this.pendingExceptions.length - MAX_PENDING_EXCEPTIONS;
+    if (excess <= 0) return;
+    const dropped = new Set(
+      this.pendingExceptions
+        .splice(0, excess)
+        .map((exception) => exception.sessionRecordingId),
+    );
+    this.pendingRecordings = this.pendingRecordings.filter(
+      (recording) => !dropped.has(recording.exceptionId),
+    );
+    if (this.debug) {
+      console.debug(`Traceway: dropped the ${excess} oldest queued exceptions`);
+    }
   }
 
   private shouldIgnore(exception: ExceptionStackTrace): boolean {
@@ -363,6 +398,8 @@ export class TracewayReactNativeClient {
   }
 
   private scheduleSync(): void {
+    // Waiting to retry: the new error goes up with that retry, not ahead of it.
+    if (this.retryTimer !== null) return;
     if (this.debounceTimer !== null) {
       clearTimeout(this.debounceTimer);
     }
@@ -373,7 +410,7 @@ export class TracewayReactNativeClient {
   }
 
   private async doSync(): Promise<void> {
-    if (this.isSyncing) return;
+    if (this.isSyncing || this.stopped) return;
     if (this.pendingExceptions.length === 0) return;
 
     this.isSyncing = true;
@@ -393,46 +430,71 @@ export class TracewayReactNativeClient {
       serverName: "",
     };
 
-    let failed = false;
+    let status = 0;
     try {
-      const success = await sendReport(
-        this.apiUrl,
-        this.token,
-        JSON.stringify(payload),
-      );
-      if (!success) {
-        failed = true;
-        this.pendingExceptions.unshift(...batch);
-        this.pendingRecordings.unshift(...recordings);
-        if (this.debug) {
-          console.error("Traceway: sync failed, re-queued exceptions");
-        }
+      let body: string;
+      try {
+        body = JSON.stringify(payload);
+      } catch (err) {
+        // Action data that cannot be written (a cycle, a BigInt): no retry would write it either.
+        status = 400;
+        throw err;
       }
+      status = await sendReport(this.apiUrl, this.token, body);
     } catch (err) {
-      failed = true;
-      this.pendingExceptions.unshift(...batch);
-      this.pendingRecordings.unshift(...recordings);
       if (this.debug) {
         console.error("Traceway: sync error:", err);
       }
-    } finally {
-      this.isSyncing = false;
-      if (this.pendingExceptions.length > 0) {
-        if (failed) {
-          this.scheduleRetry();
-        } else {
-          this.doSync();
-        }
+    }
+
+    this.isSyncing = false;
+    if (status >= 200 && status < 300) {
+      this.nextRetryDelayMs = this.retryDelayMs;
+    } else if (STOP_STATUSES.includes(status)) {
+      this.stop(status);
+      return;
+    } else if (status >= 400 && status < 500 && status !== 408 && status !== 429) {
+      // The server refuses this report as it is; sending it again would be refused again.
+      if (this.debug) {
+        console.error(`Traceway: report rejected with ${status}, dropped`);
       }
+    } else {
+      this.pendingExceptions.unshift(...batch);
+      this.pendingRecordings.unshift(...recordings);
+      this.trimPending();
+      if (this.debug) {
+        console.error("Traceway: sync failed, re-queued exceptions");
+      }
+      this.scheduleRetry();
+      return;
+    }
+    if (this.pendingExceptions.length > 0) void this.doSync();
+  }
+
+  private stop(status: number): void {
+    this.stopped = true;
+    this.pendingExceptions = [];
+    this.pendingRecordings = [];
+    if (this.debounceTimer !== null) clearTimeout(this.debounceTimer);
+    if (this.retryTimer !== null) clearTimeout(this.retryTimer);
+    this.debounceTimer = this.retryTimer = null;
+    if (this.debug) {
+      console.error(`Traceway: the server answered ${status}; uploads are off`);
     }
   }
 
   private scheduleRetry(): void {
     if (this.retryTimer !== null) return;
+    if (this.debounceTimer !== null) clearTimeout(this.debounceTimer);
+    this.debounceTimer = null;
     this.retryTimer = setTimeout(() => {
       this.retryTimer = null;
-      this.doSync();
-    }, this.retryDelayMs);
+      void this.doSync();
+    }, this.nextRetryDelayMs);
+    this.nextRetryDelayMs = Math.min(
+      this.nextRetryDelayMs * 2,
+      Math.max(MAX_RETRY_DELAY_MS, this.retryDelayMs),
+    );
   }
 
   async flush(timeoutMs?: number): Promise<void> {

@@ -1,4 +1,5 @@
 import type { TracewayReactNativeClient } from "./client.js";
+import { isInsideFetch } from "./fetch-instrumentation.js";
 
 interface TracewayXHR extends XMLHttpRequest {
   _tracewayMethod?: string;
@@ -59,7 +60,8 @@ export function installXhrInstrumentation(
     this._tracewayMethod = method;
     this._tracewayUrl = urlStr;
     this._tracewayRecorded = false;
-    this._tracewaySkip = isApiUrl(urlStr);
+    // A request `fetch` makes is the fetch wrapper's to record.
+    this._tracewaySkip = isApiUrl(urlStr) || isInsideFetch();
     return (originalOpen as (...args: unknown[]) => unknown).apply(this, [
       method,
       url,

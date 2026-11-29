@@ -11,13 +11,13 @@ describe("sendReport", () => {
     vi.restoreAllMocks();
   });
 
-  it("POSTs gzipped JSON with Content-Encoding: gzip and returns true on 200", async () => {
+  it("POSTs gzipped JSON with Content-Encoding: gzip and resolves with the status", async () => {
     const ok = await sendReport(
       "https://example.com/api/report",
       "tok",
       '{"hello":"world"}',
     );
-    expect(ok).toBe(true);
+    expect(ok).toBe(200);
 
     const [url, init] = (fetch as ReturnType<typeof vi.fn>).mock.calls[0];
     expect(url).toBe("https://example.com/api/report");
@@ -34,9 +34,35 @@ describe("sendReport", () => {
     expect(decompressed).toBe('{"hello":"world"}');
   });
 
-  it("returns false on non-200 status", async () => {
+  it("resolves with the status of an answer that is not a success", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ status: 503 }));
     const ok = await sendReport("https://example.com/api/report", "tok", "{}");
-    expect(ok).toBe(false);
+    expect(ok).toBe(503);
+  });
+
+  it("rejects after 30 seconds without an answer, and aborts the request", async () => {
+    vi.useFakeTimers();
+    try {
+      let signal: AbortSignal | undefined;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockImplementation((_url: string, init: RequestInit) => {
+          signal = init.signal ?? undefined;
+          return new Promise(() => {});
+        }),
+      );
+      const sent = sendReport("https://example.com/api/report", "tok", "{}");
+      const outcome = sent.then(
+        () => "answered",
+        () => "gave up",
+      );
+      await vi.advanceTimersByTimeAsync(29_000);
+      expect(signal?.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(await outcome).toBe("gave up");
+      expect(signal?.aborted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -18,10 +18,12 @@ import { recordNavigationOn } from "./navigation.js";
 import { collectSyncDeviceInfo } from "./device-info.js";
 
 let client: TracewayReactNativeClient | null = null;
+let warned = false;
 
 /** @internal — exposed for tests. */
 export function _resetForTesting(): void {
   client = null;
+  warned = false;
   setApiHost(null);
   setXhrApiHost(null);
 }
@@ -31,37 +33,60 @@ export function _getClient(): TracewayReactNativeClient | null {
   return client;
 }
 
+/** One step of `init`: a part of the SDK that cannot start must not stop the app, or the other parts. */
+function contained(step: () => void): void {
+  try {
+    step();
+  } catch {
+    // That part stays off.
+  }
+}
+
+/**
+ * Starts the SDK. It never throws: with a connection string it cannot use (a build without its environment
+ * variable) it logs one warning and the SDK stays off, every other function a no-op. Calling it again once it
+ * has started does nothing: the handlers and the `fetch`, XHR and console wrappers are installed once per app.
+ */
 export function init(
   connectionString: string,
   options: TracewayReactNativeOptions = {},
 ): void {
-  client = new TracewayReactNativeClient(connectionString, options);
-
+  if (client) return;
+  let started: TracewayReactNativeClient;
   try {
+    started = new TracewayReactNativeClient(connectionString, options ?? {});
+  } catch (error) {
+    if (!warned) {
+      warned = true;
+      contained(() =>
+        console.warn("Traceway: init() failed and the SDK is off:", error),
+      );
+    }
+    return;
+  }
+  client = started;
+
+  // If the apiUrl can't be parsed, continue — the instrumentations will
+  // just record every request including our own. Better than failing init.
+  contained(() => {
     const { apiUrl } = parseConnectionString(connectionString);
     const host = new URL(apiUrl).host;
     setApiHost(host);
     setXhrApiHost(host);
-  } catch {
-    // If the apiUrl can't be parsed, continue — the instrumentations will
-    // just record every request including our own. Better than failing init.
+  });
+
+  // Never let device-info collection block init.
+  if (started.captureDeviceInfo) {
+    contained(() => started.setDeviceAttributes(collectSyncDeviceInfo()));
   }
 
-  if (client.captureDeviceInfo) {
-    try {
-      client.setDeviceAttributes(collectSyncDeviceInfo());
-    } catch {
-      // Never let device-info collection block init.
-    }
+  contained(() => installGlobalHandlers(started));
+  if (started.captureNetwork) {
+    contained(() => installFetchInstrumentation(started));
+    contained(() => installXhrInstrumentation(started));
   }
-
-  installGlobalHandlers(client);
-  if (client.captureNetwork) {
-    installFetchInstrumentation(client);
-    installXhrInstrumentation(client);
-  }
-  if (client.captureLogs) {
-    installConsoleInstrumentation(client);
+  if (started.captureLogs) {
+    contained(() => installConsoleInstrumentation(started));
   }
 }
 
