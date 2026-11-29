@@ -90,6 +90,18 @@ describe("crash safety", () => {
     expect(String(warn.mock.calls[0]![0])).toContain("init() failed and the SDK is off");
   });
 
+  it("init() without a token, called again and again, warns once (js-o10)", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    // <TracewayProvider> calls init() every time it mounts.
+    for (let i = 0; i < 3; i++) traceway.init({} as never);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(traceway.getInstanceId()).toBeNull();
+    // Another mistake is another warning.
+    traceway.init({ token: "t", baseUrl: "ftp://x" } as never);
+    traceway.init({ token: "t", baseUrl: "ftp://x" } as never);
+    expect(warn).toHaveBeenCalledTimes(2);
+  });
+
   it("a second init() is ignored until shutdown()", async () => {
     installFakeNative();
     init();

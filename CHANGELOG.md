@@ -268,6 +268,12 @@ Fixes:
 - A hidden tab that the browser discards (no `pagehide`) continues its session when it is loaded again. The
   segment a streaming replay uploads when the tab is hidden, and a segment that fills up there, stored the session
   as open again, so the reload started a second session for the same visit.
+- An uncaught value that is neither an Error nor a string (`Promise.reject({ code: "E_PAYMENT" })`, `throw 42`)
+  is reported with the description `captureException` gives it (type `Error`, the value as bounded JSON). It was
+  an exception without type, message or stack: all of them made one issue named "unknown exception", and a second
+  one within a second was suppressed as a repeat of the first.
+- `init()` that fails for the same reason again (no token: a provider that mounts again, a call in a render path)
+  warns once, not on every call; also in `@tracewayapp/react-native`.
 
 ### React Native (`@tracewayapp/react-native`): OpenTelemetry from JavaScript, session replay from the native SDKs
 

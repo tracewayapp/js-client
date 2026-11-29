@@ -155,6 +155,18 @@ describe("init() never throws (JS-1)", () => {
     },
   );
 
+  it("init() without a token, called again and again, warns once (js-o10)", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    // A provider that mounts again, a call in a render path: the same mistake every time.
+    for (let i = 0; i < 3; i++) init({} as any);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(getClient()).toBeNull();
+    // Another mistake is another warning.
+    init({ token: "tok", baseUrl: "ftp://host" } as any);
+    init({ token: "tok", baseUrl: "ftp://host" } as any);
+    expect(warn).toHaveBeenCalledTimes(2);
+  });
+
   it("accepts null options and options it cannot use", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     // The deprecated connection-string form, whose second argument may be anything.
@@ -1011,6 +1023,39 @@ describe("the page's own crashes still reach the page (§13.3)", () => {
     removeEventListener("unhandledrejection", listener);
     expect(listener).toHaveBeenCalledWith(event);
     expect(event.defaultPrevented).toBe(false);
+  });
+});
+
+describe("an uncaught value that is not an Error or a string (js-o7)", () => {
+  const uncaught = (value: unknown, rejection: boolean) =>
+    window.dispatchEvent(
+      rejection
+        ? Object.assign(new Event("unhandledrejection", { cancelable: true }), { reason: value })
+        : new ErrorEvent("error", { error: value, message: "Uncaught", cancelable: true }),
+    );
+
+  it("is reported with the description captureException gives it, not as an empty exception", async () => {
+    init({ ...CS, ...options() });
+    let ran = 0;
+    uncaught({ code: "E_PAYMENT", get secret() { return ran++; }, toJSON: () => ran++ }, true);
+    uncaught(42, false);
+    captureException({ code: "E_PAYMENT" });
+    // Errors, strings and objects that describe themselves stay as the instrumentation records them.
+    uncaught(new TypeError("x is undefined"), true);
+    uncaught("plain text", true);
+    uncaught({ name: "ApiError", message: "status 500" }, true);
+    const described = (await exported())
+      .filter((r) => r.eventName === "exception")
+      .map((r) => [r.attributes["exception.type"], r.attributes["exception.message"]]);
+    expect(described).toEqual([
+      ["Error", '{"code":"E_PAYMENT"}'],
+      ["Error", "42"],
+      ["Error", '{"code":"E_PAYMENT"}'],
+      ["TypeError", "x is undefined"],
+      [undefined, "plain text"],
+      ["ApiError", "status 500"],
+    ]);
+    expect(ran).toBe(0);
   });
 });
 

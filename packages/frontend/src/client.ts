@@ -142,6 +142,22 @@ const MAX_DESCRIBED_BYTES = 56 * 1024;
 /** Marker events an `emit` action may set off through other triggers, one inside the other. */
 const MAX_EMIT_DEPTH = 4;
 
+/**
+ * An uncaught value that is neither an Error nor a string (`Promise.reject({ code: "E_PAYMENT" })`, `throw 42`)
+ * has no name, message or stack for the errors instrumentation to record: every one of them became the same empty
+ * exception. It is described as `captureException` describes such a value, without a stack, which it has none of.
+ */
+function undescribed(error: unknown): Record<string, string> {
+  if (typeof error === "string" || typeof (error as { message?: unknown })?.message === "string")
+    return {};
+  const message = cut(safeJson(error));
+  return {
+    "exception.type": "Error",
+    "exception.message": message,
+    "exception.stacktrace": `Error: ${message}`,
+  };
+}
+
 function cut(text: string): string {
   return typeof text === "string" && text.length > MAX_BODY_CHARS
     ? text.slice(0, MAX_BODY_CHARS)
@@ -886,7 +902,7 @@ export class TracewayFrontendClient {
     const instrumentations: Instrumentation[] = [
       new ErrorsInstrumentation({
         // Called with what was thrown right before the record is emitted.
-        applyCustomAttributes: (error) => ((this.thrown = error), {}),
+        applyCustomAttributes: (error) => ((this.thrown = error), undescribed(error)),
       }),
     ];
     // The fetch and XHR instrumentations call `Object.hasOwn` for every request. Where it is missing (before Chrome
