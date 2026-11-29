@@ -33,16 +33,22 @@ The recorder is a native module of this package. Without it (Expo Go, or a binar
 Telemetry and replay leave the device on separate paths. JavaScript never sees the recording, and native code never sees a log line. The session id ties them together: JavaScript names the session, the recorder stamps every segment with it, and an exception's clip carries the exception's id.
 
 ```
- JavaScript (your bundle)                 Native (Kotlin / Swift)             Traceway server
+ JavaScript (your bundle)               Native (Kotlin / Swift)            Traceway server
 
- instrumentation ──► router, buffer,      touch tracker ──taps──┐
- (errors, requests,   triggers                                  ▼
-  console, your calls)    │               TracewayReactNative module
-                          ▼               (device details, key-value store,
-                   OTLP transport ─────────────────────────────────────────►  /api/otel/v1/logs, /traces, /metrics
-                   sessions, OpAMP ◄───────────────────────────────────────►  /api/otel/v1/opamp
-                   replay controller ──session, settings, "upload a clip"──►
-                                          wireframe recorder ──────────────►  /api/recordings
+ instrumentation                        touch tracker
+ (errors, requests, console,                  │ taps
+  your own calls)                             ▼
+        │                               TracewayReactNative module
+        ▼                               (device details, key-value
+ router, buffer, triggers ◄──── taps ──  store, recorder controls)
+        │                                     │
+        ▼                                     │
+ OTLP transport ───────────────────────────────────────────────►  /api/otel/v1/logs, /traces, /metrics
+ sessions, OpAMP client ◄──────────────────────────────────────►  /api/otel/v1/opamp
+                                              │ session, settings,
+ replay controller ───────────────────────►   │ "upload a clip"
+                                              ▼
+                                        wireframe recorder ────►  /api/recordings
 ```
 
 | Thing | Owner | Notes |
