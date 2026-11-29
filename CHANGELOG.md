@@ -314,6 +314,11 @@ Fixes:
   the SDK's OpenTelemetry jars and React Native's `jspecify` both carry. An app without Expo sets both by hand.
 - **Requirements**: React Native 0.76 or later; the app has to be rebuilt (`pod install`; a development build for
   Expo). Remote collection settings need a Traceway server that serves them to React Native projects.
+- **Uploads**: a request that is not answered within 30 seconds counts as failed and is retried like any other
+  (after 5, 30 and 120 seconds). A connection that died without a reset used to leave the request pending for
+  good: nothing more was sent until the app restarted, and `flush()` and `shutdown()` never resolved. A flush (the
+  app going to the background or coming back, `flush()`) that tries a waiting batch before its retry is due no
+  longer uses up one of its retries: a few switches without a connection used to drop a report within seconds.
 - `@tracewayapp/opamp`: the wire codec no longer needs `TextEncoder`/`TextDecoder` (Hermes got `TextDecoder` late);
   `utf8Encode` and `utf8Decode` are exported.
 

@@ -15,6 +15,8 @@ const MAX_QUEUED_REQUESTS = 50;
 const MAX_QUEUED_CHARS = 4 * 1024 * 1024;
 /** Below this a gzip header costs more than it saves. */
 const GZIP_MIN_CHARS = 1024;
+/** How long one upload may take. Without a limit, an upload that is never answered would be the last one tried. */
+const UPLOAD_TIMEOUT_MS = 30_000;
 
 export type FetchLike = (
   url: string,
@@ -22,6 +24,7 @@ export type FetchLike = (
     method: string;
     headers: Record<string, string>;
     body: string | Uint8Array;
+    signal?: AbortSignal;
   },
 ) => Promise<{ ok: boolean; status: number }>;
 
@@ -33,14 +36,19 @@ interface Pending {
 /**
  * Posts OTLP/HTTP JSON to one endpoint, one request at a time, gzipped: by fflate here, or by React Native where
  * it compresses a body itself (`nativeGzip`, Android). A request the server could not take
- * (no connection, 429, 5xx) is kept and sent again after 5, 30 and 120 seconds, then dropped; a request it
- * refused for good is dropped at once. The queue is in memory: what is in it when the app is killed is lost.
+ * (no connection, no answer within 30 seconds, 429, 5xx) is kept and sent again after 5, 30 and 120 seconds, then
+ * dropped; a request it refused for good is dropped at once. The queue is in memory: what is in it when the app is
+ * killed is lost.
  */
 export class OtlpHttpSender {
   private queue: Pending[] = [];
   private queuedChars = 0;
   private sending: Promise<void> | null = null;
   private timer: ReturnType<typeof setTimeout> | null = null;
+  /** When the retry that `timer` waits for is due. */
+  private retryAt = 0;
+  /** A flush cut the wait for a retry short: the attempt it makes is not one of the batch's three. */
+  private early = false;
   private stopped = false;
   /** Requests given up on, for `traceway.collection.health`. */
   dropped = 0;
@@ -69,9 +77,16 @@ export class OtlpHttpSender {
     return this.drain().then(() => true);
   }
 
-  /** Sends what is queued now, without waiting for a retry delay. */
+  /**
+   * Sends what is queued now, without waiting for a retry delay. Tried before its retry was due, a batch that
+   * fails again keeps its retries and their times: the app going to the background and coming back a few times
+   * without a connection must not use them up in seconds.
+   */
   flush(): Promise<void> {
-    if (this.timer !== null) clearTimeout(this.timer);
+    if (this.timer !== null) {
+      clearTimeout(this.timer);
+      this.early = true;
+    }
     this.timer = null;
     return this.drain();
   }
@@ -101,15 +116,20 @@ export class OtlpHttpSender {
   private async run(): Promise<void> {
     while (this.queue.length > 0 && !this.stopped) {
       const next = this.queue[0]!;
+      const early = this.early;
+      this.early = false;
       const outcome = await this.post(next.body);
       if (this.stopped) return;
       if (outcome === "retry") {
-        const delay = RETRY_DELAYS_MS[next.attempts++];
+        const delay = early
+          ? Math.max(0, this.retryAt - Date.now())
+          : RETRY_DELAYS_MS[next.attempts++];
         if (delay === undefined) {
           this.remove(next);
           this.dropped++;
           continue;
         }
+        this.retryAt = Date.now() + delay;
         this.timer = setTimeout(() => {
           this.timer = null;
           void this.drain();
@@ -145,11 +165,7 @@ export class OtlpHttpSender {
             payload = body;
           }
       }
-      const response = await this.fetchImpl(this.url, {
-        method: "POST",
-        headers,
-        body: payload,
-      });
+      const response = await this.answered(headers, payload);
       if (response.ok) return "sent";
       if (PERMANENT_FAILURES.has(response.status)) {
         debugLog(`${this.url} answered ${response.status}; the batch is dropped`, undefined, true);
@@ -158,6 +174,38 @@ export class OtlpHttpSender {
       return "retry";
     } catch {
       return "retry";
+    }
+  }
+
+  /**
+   * The answer to one request, or a rejection after 30 seconds without one: a connection that died without a reset
+   * (Wi-Fi to cellular, a captive portal) leaves the promise of React Native's `fetch` pending for good.
+   */
+  private async answered(
+    headers: Record<string, string>,
+    body: string | Uint8Array,
+  ): Promise<{ ok: boolean; status: number }> {
+    const controller =
+      typeof AbortController === "function" ? new AbortController() : null;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        this.fetchImpl(this.url, {
+          method: "POST",
+          headers,
+          body,
+          ...(controller ? { signal: controller.signal } : {}),
+        }),
+        // Not only the abort: a fetch that ignores its signal must not hold the queue either.
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => {
+            reject(new Error("upload timed out"));
+            controller?.abort();
+          }, UPLOAD_TIMEOUT_MS);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
     }
   }
 }
