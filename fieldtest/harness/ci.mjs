@@ -13,6 +13,7 @@
 //           S0 is the startup procedure instead (loadtest.mjs): `--startup-rounds` rounds (10), each loading the app
 //           cold once in every variant.
 // evidence: one stream-img evidence run of the scenario.
+// quick:    one block (block 1) of `variants` in the order given, without a warm-up: the short benchmark.
 // Writes <results>/<campaign>/web@ci/ci-<scenario>.json (what ran, and how) and exits 1 if a run failed.
 import fs from "node:fs";
 import os from "node:os";
@@ -37,6 +38,8 @@ const seed = Number(args.seed) >>> 0;
 /** The runs of this job, in the order they run. */
 function plan() {
   if (args.mode === "evidence") return [{ variant: "stream-img", block: 0, order: 0, evidence: true }];
+  if (args.mode === "quick")
+    return args.variants.split(",").map((v) => v.trim()).filter(Boolean).map((variant, order) => ({ variant, block: 1, order }));
   if (args.mode === "plan" && scenario === "S0") {
     return Array.from({ length: Number(args["startup-rounds"]) }, (_, i) => ({ startupRound: i + 1 }));
   }

@@ -9,9 +9,9 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'smoke: one S1 block of off, off2 and stream-img, and one S6 stream-img evidence run; plan: blocks of the scenarios below'
+        description: 'smoke: one S1 block of off, off2 and stream-img, and one S6 stream-img evidence run; plan: blocks of the scenarios below; quick: one block of the variants below, in that order, without a warm-up'
         type: choice
-        options: [smoke, plan]
+        options: [smoke, plan, quick]
         default: smoke
       scenarios:
         description: 'plan mode: scenarios, comma-separated (S1..S6; S0 is the startup procedure, 10 rounds), one job each'
