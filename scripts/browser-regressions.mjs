@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
 import { crc32, deflateSync, gunzipSync } from "node:zlib";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { chromium, expect } from "@playwright/test";
 import { encodeServerToAgent } from "../packages/opamp/dist/index.mjs";
 
@@ -27,6 +27,10 @@ const server = createServer(async (req, res) => {
     res.setHeader("Content-Type", "text/javascript");
     return res.end(bundle);
   }
+  if (req.url === "/noise.png") {
+    res.setHeader("Content-Type", "image/png");
+    return res.end(png(600, 400, null));
+  }
   if (req.url === "/picture.png") {
     res.setHeader("Content-Type", "image/png");
     return res.end(png(160, 120, [90, 160, 60]));
@@ -39,10 +43,13 @@ const server = createServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     let body = Buffer.concat(chunks);
+    const wireBytes = body.length;
     if (req.headers["content-encoding"] === "gzip") body = gunzipSync(body);
     requests.push({
       path: req.url,
       auth: req.headers.authorization,
+      encoding: req.headers["content-encoding"],
+      wireBytes,
       body: body.toString(),
     });
     if (req.url.endsWith("/opamp")) {
@@ -67,7 +74,9 @@ const server = createServer(async (req, res) => {
     }
     if (req.url.endsWith("/logs")) {
       if (failLogs) {
-        res.statusCode = 400;
+        // Down for longer than an export waits: the batch goes to the outbox. A 4xx would be dropped, as refused.
+        res.statusCode = 503;
+        res.setHeader("Retry-After", "60");
         return res.end();
       }
       const data = JSON.parse(body);
@@ -86,6 +95,24 @@ const server = createServer(async (req, res) => {
     return res.end("{}");
   }
   res.setHeader("Content-Type", "text/html");
+  // A policy that allows the page's own scripts and no blob: workers.
+  if (req.url === "/csp")
+    res.setHeader(
+      "Content-Security-Policy",
+      "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:",
+    );
+  // A picture with enough detail for the browser to count it as the largest contentful paint.
+  if (req.url === "/hero")
+    return res.end(
+      '<!doctype html><title>Traceway hero fixture</title><img src="/noise.png" width="600" height="400">' +
+        '<button id="action">Action</button><script src="/sdk.js"></script>',
+    );
+  if (req.url === "/phone")
+    return res.end(
+      '<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1"><title>Traceway phone fixture</title>' +
+        `<div id="grid" style="display:flex;flex-wrap:wrap">${'<div style="flex:1 1 90px;padding:4px"><span>cell</span></div>'.repeat(500)}</div>` +
+        '<script src="/sdk.js"></script>',
+    );
   if (req.url === "/masking")
     return res.end(
       '<!doctype html><title>Traceway mask fixture</title>' +
@@ -107,7 +134,7 @@ const server = createServer(async (req, res) => {
 await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
 const origin = `http://127.0.0.1:${server.address().port}`;
 
-/** An opaque RGB PNG of one colour. */
+/** An opaque RGB PNG of one colour, or of noise without one. */
 const png = (width, height, rgb) => {
   const chunk = (type, data) => {
     const out = Buffer.alloc(12 + data.length);
@@ -122,11 +149,12 @@ const png = (width, height, rgb) => {
   header.writeUInt32BE(height, 4);
   header[8] = 8;
   header[9] = 2;
-  const row = Buffer.concat([Buffer.from([0]), Buffer.from(Array.from({ length: width }, () => rgb).flat())]);
+  const row = () =>
+    Buffer.concat([Buffer.from([0]), rgb ? Buffer.from(Array.from({ length: width }, () => rgb).flat()) : randomBytes(width * 3)]);
   return Buffer.concat([
     Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
     chunk("IHDR", header),
-    chunk("IDAT", deflateSync(Buffer.concat(Array.from({ length: height }, () => row)))),
+    chunk("IDAT", deflateSync(Buffer.concat(Array.from({ length: height }, row)))),
     chunk("IEND", Buffer.alloc(0)),
   ]);
 };
@@ -1332,9 +1360,174 @@ try {
       assert(sent.every(r => !r.path.startsWith("/api/")), "standalone must never contact Traceway APIs");
       for (const request of sent) {
         assert.equal(request.auth, request.path === "/separate/v1/metrics" ? "Bearer metrics-only" : undefined);
+        // Another provider may not allow the header across origins: only Traceway's endpoints get gzip.
+        assert.equal(request.encoding, undefined, `${request.path} was sent with Content-Encoding`);
       }
     } finally {
       await standaloneContext.close();
+    }
+  });
+  await check("logs, spans and metrics leave for Traceway gzipped", async () => {
+    const gzipContext = await browser.newContext();
+    const tab = await gzipContext.newPage();
+    try {
+      await tab.goto(origin);
+      const start = requests.length;
+      await tab.evaluate(async () => {
+        Traceway.init({
+          token: "browser",
+          baseUrl: location.origin,
+          remoteConfig: false,
+          sessionRecording: false,
+          captureWebVitals: false,
+          captureResourceTiming: false,
+          collection: { signals: { network: { mode: "stream" } } },
+        });
+        for (let i = 0; i < 100; i++) console.log("cart updated", { items: i });
+        for (let i = 0; i < 20; i++) await fetch(`/gzip-check-request/${i}`);
+        Traceway.count("checkout.complete");
+        Traceway.captureException(new Error("gzip-check"));
+        await Traceway.flush();
+      });
+      const sent = requests.slice(start).filter((r) => /^\/api\/otel\/v1\/(logs|traces|metrics)$/.test(r.path));
+      for (const kind of ["logs", "traces", "metrics"])
+        assert(sent.some((r) => r.path.endsWith(kind) && r.encoding === "gzip"), `no gzipped ${kind} upload`);
+      for (const request of sent)
+        if (request.body.length >= 1024)
+          assert.equal(request.encoding, "gzip", `${request.path} of ${request.body.length} bytes left uncompressed`);
+      // The exception with its hundred console lines: a few KB instead of tens.
+      const flushed = sent.find((r) => r.path.endsWith("/logs") && r.body.includes("gzip-check"));
+      assert(flushed.body.length > 20_000 && flushed.wireBytes < flushed.body.length / 5, `${flushed.wireBytes} of ${flushed.body.length}`);
+    } finally {
+      await gzipContext.close();
+    }
+  });
+  await check("console lines between style changes force no layout on a phone", async () => {
+    // On a phone, and in a frame, reading window.innerWidth makes the browser lay the page out first.
+    const phone = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 3, isMobile: true, hasTouch: true });
+    const tab = await phone.newPage();
+    try {
+      await tab.goto(`${origin}/phone`);
+      await tab.evaluate(() =>
+        Traceway.init({ token: "browser", baseUrl: location.origin, remoteConfig: false, sessionRecording: false, captureWebVitals: false }),
+      );
+      const cdp = await phone.newCDPSession(tab);
+      await cdp.send("Performance.enable");
+      const layouts = async () => (await cdp.send("Performance.getMetrics")).metrics.find((m) => m.name === "LayoutCount").value;
+      const before = await layouts();
+      await tab.evaluate(() => {
+        const grid = document.getElementById("grid");
+        for (let i = 0; i < 300; i++) {
+          grid.style.paddingLeft = `${i % 7}px`;
+          console.log("step", i);
+        }
+      });
+      const forced = (await layouts()) - before;
+      assert(forced <= 10, `${forced} layouts for 300 console lines`);
+    } finally {
+      await phone.close();
+    }
+  });
+  await check("init() after the page has loaded records the landing navigation and the page load", async () => {
+    const lateContext = await browser.newContext();
+    const tab = await lateContext.newPage();
+    try {
+      await tab.goto(origin);
+      await tab.waitForLoadState("load");
+      await tab.waitForTimeout(300);
+      const start = logs.length;
+      await tab.evaluate(() =>
+        Traceway.init({
+          token: "browser",
+          baseUrl: location.origin,
+          remoteConfig: false,
+          sessionRecording: false,
+          captureWebVitals: false,
+          collection: { signals: { navigation: { mode: "stream" }, resourceTiming: { mode: "stream" } } },
+        }),
+      );
+      await expect
+        .poll(async () => {
+          await tab.evaluate(() => Traceway.flush());
+          const names = logs.slice(start).map((log) => log.eventName);
+          return ["browser.navigation", "browser.navigation_timing"].map((name) => names.filter((n) => n === name).length);
+        })
+        .toEqual([1, 1]);
+    } finally {
+      await lateContext.close();
+    }
+  });
+  await check("an older browser's requests and pages work as without the SDK", async () => {
+    // Emulated by taking away what such a browser lacks: Object.hasOwn (before Chrome 93, Firefox 92, Safari 15.4)
+    // and Array.prototype.findLast (before Chrome 97, Firefox 104, Safari 15.4).
+    for (const strip of [
+      () => delete Object.hasOwn,
+      () => delete Array.prototype.findLast,
+    ]) {
+      const oldContext = await browser.newContext();
+      await oldContext.addInitScript(strip);
+      const tab = await oldContext.newPage();
+      const pageErrors = [];
+      tab.on("pageerror", (error) => pageErrors.push(error.message));
+      try {
+        await tab.goto(`${origin}/hero`);
+        const start = logs.length;
+        const answers = await tab.evaluate(async () => {
+          Traceway.init({ token: "browser", baseUrl: location.origin, remoteConfig: false, sessionRecording: false });
+          const status = (sent) => sent.then((response) => response.status, (error) => String(error));
+          return [
+            await status(fetch("/old-browser/get")),
+            await status(fetch("/old-browser/post", { method: "POST", body: "{}" })),
+            // The instrumentation copies the request for its span first: after a failure the app's own is spent.
+            await status(fetch(new Request("/old-browser/request", { method: "POST", body: "{}" }), { headers: { "x-app": "1" } })),
+            await new Promise((resolve) => {
+              const xhr = new XMLHttpRequest();
+              xhr.open("POST", "/old-browser/xhr");
+              xhr.onload = () => resolve(xhr.status);
+              xhr.onerror = () => resolve("XHR error");
+              xhr.send("{}");
+            }),
+          ];
+        });
+        assert.deepEqual(answers, [200, 200, 200, 200]);
+        // The largest contentful paint is reported once the user acts and the page is hidden.
+        await tab.click("#action");
+        await tab.waitForTimeout(500);
+        await tab.evaluate(() => {
+          Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" });
+          document.dispatchEvent(new Event("visibilitychange"));
+        });
+        await tab.waitForTimeout(500);
+        await tab.evaluate(() => Traceway.flush());
+        assert.deepEqual(pageErrors, []);
+        assert.deepEqual(logs.slice(start).filter((log) => log.eventName === "exception"), []);
+      } finally {
+        await oldContext.close();
+      }
+    }
+  });
+  await check("a Content-Security-Policy without blob: workers costs one violation, and the replay is still uploaded", async () => {
+    const cspContext = await browser.newContext();
+    const tab = await cspContext.newPage();
+    try {
+      await tab.goto(`${origin}/csp`);
+      const start = recordings.length;
+      await tab.evaluate(async () => {
+        window.__violations = [];
+        document.addEventListener("securitypolicyviolation", (event) => window.__violations.push(event.violatedDirective));
+        Traceway.init({ token: "browser", baseUrl: location.origin, remoteConfig: false, recordAllSessions: true, captureWebVitals: false });
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+        for (let round = 0; round < 3; round++) {
+          document.body.append(document.createElement("p"));
+          Traceway.captureException(new Error(`csp ${round}`));
+          await Traceway.flush();
+        }
+      });
+      await expect.poll(() => recordings.length).toBeGreaterThan(start);
+      // The Worker is tried once per page; after that the main thread does the work.
+      assert.deepEqual(await tab.evaluate(() => window.__violations), ["worker-src"]);
+    } finally {
+      await cspContext.close();
     }
   });
   assert.deepEqual(errors, []);
