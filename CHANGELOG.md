@@ -57,9 +57,11 @@ All ten workspace packages move to 2.1.0 together, as the repo releases them: th
   SDKs' `error`, the value thrown or passed to `captureException` (undefined for a message), and `isMessage`, so
   `beforeCapture: (e) => !(e.error instanceof PaymentDeclined)` works.
 - The replay honours `replay.images` (default `"wifi"`): `"off"` records pictures as empty boxes of their size,
-  `"wifi"` keeps URL references, `"always"` also adds small copies of the pictures the page may read (displayed size,
-  at most 384 px, JPEG 0.45, at most 48 KiB each, 128 kept, 4 MiB per session) without touching the page's own
-  `<img>` elements. A picture with transparency is never JPEG, which would replay it as a black box: it is PNG at
+  `"wifi"` keeps URL references, `"always"` also adds small copies of the `<img>` pictures the SDK may read to the
+  replay's full snapshots (displayed size, at most 384 px, JPEG 0.45, at most 48 KiB each, 128 kept, 4 MiB per
+  session) without touching the page's own `<img>` elements. That is a picture of the page's origin, and one of another origin (a CDN) whose server allows
+  CORS: the SDK loads it once more, in CORS mode, into an image of its own, and uses that copy. A server without CORS
+  headers keeps its pictures as URLs; the browser logs one CORS error for its origin, which the SDK asks no more. A picture with transparency is never JPEG, which would replay it as a black box: it is PNG at
   most 192 px. A replay segment holds at most 128 KiB (131,072 characters) of copies: a segment that would go over
   it loses its copies and keeps the URL references (`src`, `srcset`, `poster`, SVG `href`), so it replays exactly as
   under `"wifi"`, and the next segment starts with its own allowance. `"always"` never shows fewer pictures than
@@ -124,6 +126,20 @@ All ten workspace packages move to 2.1.0 together, as the repo releases them: th
 - `useTraceway()` and `getTraceway()` no longer throw outside the provider or plugin.
 - jQuery no longer reports requests the app aborted (`jqXHR.abort()`).
 - A click on an SVG is reported on the nearest HTML element.
+- The event that fills a replay segment is its last one. It used to be stored after the snapshot that starts the next
+  segment, which rrweb stamps once it has serialized the page, so the timestamps went back by that time (13–55 ms on
+  a slow phone) at every segment start. A snapshot slower than the segment no longer starts another one.
+- Streaming, an exception's replay clip is uploaded on its own, as on the mobile SDKs. It used to go up under the
+  index of the segment in progress, which the server stored under the same name when the segment completed: the
+  issue then showed the whole segment instead of its clip. The clip still counts against its session's
+  `traceway.collection.*` budget. Buffering, a clip ends the segment in progress, which goes up as the session's
+  next segment while the next one starts from a new snapshot, and a buffered segment goes up once: a second clip
+  within the lookback used to send the first one's segment again under the same index, so the first exception's
+  clip took the later events.
+- With `replay.images: "always"`, picture copies go into full snapshots only. A copy in the nodes a change adds made
+  rrweb's player, when it seeks (the dashboard opens a replay at its end), lose the rest of that change: what the
+  page added after a segment started was missing from the replay. A picture added later keeps its URL until the
+  next snapshot.
 - The replay upload queue holds at most 20 batches; dropped ones are counted in `traceway.replay.failed_segments`.
   Checkpoints over 512 KiB go to IndexedDB only, not to session storage.
 - `metric()` ignores NaN, negative and non-number values.

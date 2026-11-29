@@ -461,8 +461,10 @@ describe("device metrics", () => {
     localStorage.clear();
 
     history.replaceState(null, "", "/");
-    const now = Date.now();
     start();
+    // At least a second after the landing view started, which start() stamps: read after it, as start() can take a
+    // millisecond or more on a busy machine.
+    const now = Date.now();
     vi.spyOn(Date, "now").mockReturnValue(now + 1_000);
     client.recordNavigation("/home", "push");
     await client.flush();

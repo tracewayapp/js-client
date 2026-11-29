@@ -322,9 +322,16 @@ its timers and clears stored telemetry; the remote-config cache is separate.
 ### Replay
 
 rrweb (2.2) is imported lazily, so it loads only when replay is not off. `ReplayController` streams completed
-segments, or keeps them in a byte- and age-bounded buffer; a flush uploads the buffered segments in the lookback window
-plus the in-progress segment as the clip of the triggering exception (it keeps its segment index, so the full segment
-later overwrites it on the server).
+segments, or keeps them in a byte- and age-bounded buffer. The server stores a session's segment under
+`sessions/<id>/<index>.json`, so no index goes up twice with different events, as on the mobile SDKs. Buffering, a
+flush uploads the buffered segments in the lookback window, which then leave the buffer, and ends the in-progress
+segment: it goes up with `nextSegmentIndex()` as the clip of the triggering exception, and the next segment starts from
+a new full snapshot. Streaming, the in-progress segment goes up as the exception's clip without a session or index:
+the session gets the segment when it completes. Only a capture's flush while streaming sends the in-progress segment
+under the index it will complete with, which the completed segment then replaces. A segment rotates on the first event at least
+`segmentDuration` after its start, which is its last event; then `takeFullSnapshot()` starts the next one. rrweb
+stamps that snapshot after serializing the page, so the event that filled the segment is older than it. A Meta or
+FullSnapshot never rotates.
 
 `SessionRecorder` turns the `maskAllInputs` setting into rrweb's `maskInputOptions` (`MASKED_INPUTS`: the types
 rrweb's own `maskAllInputs: true` covers plus `hidden` and `file`, which that switch leaves out; unset when the
@@ -343,11 +350,18 @@ kept as it was. The text of a `<style>` is CSS, not text of the page: rrweb 2.1.
 text node, so both `maskEvent` and the image sanitiser tell it by its parent. `replay.images` (core settings, default
 `wifi`):
 `off` adds `img, picture, image, input[type=image]` to the block selector; `wifi` keeps URL references
-(`inlineImages` stays off); `always` runs `ImageInliner` (`replay/inline-images.ts`) on full snapshots and mutation
-adds, which sets rrweb's `rr_dataURL` on serialized `<img>` nodes from an offscreen canvas (displayed size; alpha
+(`inlineImages` stays off); `always` runs `ImageInliner` (`replay/inline-images.ts`) on full snapshots, which sets
+rrweb's `rr_dataURL` on serialized `<img>` nodes from an offscreen canvas (displayed size; alpha
 scanned at every size, PNG ≤ 192 px with alpha, never JPEG, else JPEG 0.45 ≤ 384 px; ≤ 48 KiB after one half-size
 retry, LRU of 128, 4 MiB per session kept in
-sessionStorage across pages, 16 ms per event) and never touches the page's elements. `ReplaySegmentImages` holds a
+sessionStorage across pages, 16 ms per event) and never touches the page's elements. A picture that taints the
+canvas (another origin, loaded without `crossorigin`) is loaded again by `loadWithCors`: an `Image` of the SDK's own
+with `crossOrigin = "anonymous"`, the page image's `referrerPolicy` and `fetchpriority=low`, at most 16 at a time.
+Its copy goes into the nodes that wait for it while their `ReplaySegmentImages` is not `closed` (the recorder closes
+a segment when it leaves `current`) and into the LRU for the next snapshots; a refused load marks the origin, which
+is not asked again on that page. Mutation adds are only sanitized, never given a copy: when rrweb 2.2's Replayer
+seeks, it builds them into its virtual DOM (rrdom), and rrweb-snapshot's `buildNode` reads `currentSrc` of an `img`
+with `rr_dataURL`, which an rrdom element does not have; the throw loses the rest of the mutation. `ReplaySegmentImages` holds a
 segment's allowance of 131,072 characters of copies; the copy that would go over it removes every `rr_dataURL` the
 segment has and stops the encoder until the next segment, and nothing else changes, so the segment is what `wifi`
 records. Under every policy `ImageInliner.sanitize` removes page-supplied `data:image/` values from attributes,

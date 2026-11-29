@@ -596,7 +596,8 @@ export class TracewayFrontendClient {
       undefined,
       (segment, serialized) => {
         const accepted = this.collectionBudget.admit(
-          segment.sessionId ?? null,
+          // A streaming exception's clip goes up without a session; it counts against the one it was recorded in.
+          segment.sessionId ?? this.sessions.currentId(),
           new TextEncoder().encode(serialized).byteLength,
           segment.events.length,
         );

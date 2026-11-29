@@ -343,7 +343,7 @@ outside a mask:
 |-------|-----------------------|
 | `"off"` | Every `img`, `picture`, SVG `image` and `<input type="image">` as an empty box of its size, without its URL |
 | `"wifi"` (default) | The pictures, loaded from their URLs when the replay plays; no pixels are uploaded |
-| `"always"` | The same, plus a small copy of each picture the page may read (its own origin, or another one that serves it with CORS) in the recording, so the replay shows it even when the URL no longer works. It never shows fewer pictures than `"wifi"` |
+| `"always"` | The same, plus a small copy of the pictures the SDK may read in the recording (see [which pictures get a copy](#which-pictures-get-a-copy)), so the replay shows them even when the URL no longer works. It never shows fewer pictures than `"wifi"` |
 
 The `replayImages` option is its ceiling in code (default `"always"`): the lower of the two applies
 (`off` < `wifi` < `always`), as with the mobile SDKs' `replayImages`. With `replayImages: "off"` no rule can put
@@ -357,18 +357,40 @@ allow. The exception is a `data:image/svg+xml` value of at most 4,096 characters
 vector icons such as checkbox ticks, close buttons and select arrows. An `<img>` whose `data:` source is removed
 keeps its box size in the replay, so the layout does not shift.
 
-With `"always"` a loaded `<img>` is drawn at its displayed size: a picture with transparency as PNG at most 192 px
-on the longest side (never JPEG, which would replay its transparent pixels as black), any other as JPEG at quality
-0.45 at most 384 px. One larger than 48 KiB is tried once at half the size and otherwise left as a URL. The SDK keeps up to 128 pictures for the next snapshots (the one used longest
-ago makes room), adds at most 4 MiB of them to a session's recording, and spends at most 16 ms on them per
-recorded change; what is left is added at the next snapshot. Pictures of other origins that the browser does not
-let the page read stay URL references: the SDK never changes the page's own `<img>` elements (rrweb's own
-`inlineImages` would set `crossOrigin` on them, which reloads them and breaks those without CORS headers). The
-browser has no network type check: `"wifi"` behaves like the mobile SDKs on a metered network. Session events
+#### Which pictures get a copy
+
+With `"always"`, an `<img>` gets a copy in the recording when all of these hold; any other picture stays a URL
+reference, as under `"wifi"`:
+
+- **It is in a snapshot, loaded and shown.** Copies go into full snapshots only: the one that starts each replay
+  segment (every 30 s by default), and the one taken when a session opens again or a hidden page comes back. The
+  picture is outside `traceway-mask` and `traceway-blank`, and has loaded and is shown (a width and height above 0)
+  at that moment. A picture the page adds or changes later keeps its URL until the next snapshot: when rrweb's player
+  seeks (the dashboard opens a replay at its end), it cannot rebuild a copy in the nodes a change adds, and would
+  lose the rest of that change. Other kinds of pictures (CSS backgrounds, `<video>` posters, SVG `<image>`) never
+  get one.
+- **The SDK may read its pixels.** That is a picture of the page's own origin, a `data:` or `blob:` URL, or one the
+  page loaded with `crossorigin` from a server that allows CORS. Any other picture of another origin (a CDN, say)
+  is loaded once more by the SDK, in CORS mode, into an image of its own that never joins the page: it gets a copy
+  when its server answers with `Access-Control-Allow-Origin` (`*` or the page's origin), as many CDNs do, and the
+  copy is added once it arrives, or at the next snapshot when that picture's segment has already ended. That second
+  request is often answered from the browser's cache, and the SDK makes at most 16 of them at a time; a picture
+  left over is tried at the next snapshot. When the server sends no CORS headers, the browser logs the refused
+  request as a CORS error on the console, the picture stays a URL reference, and the SDK asks that origin nothing
+  more on that page: one such error per origin. The SDK never changes the page's own `<img>` elements (rrweb's own
+  `inlineImages` would set `crossOrigin` on them, which reloads them and breaks those without CORS headers).
+- **It fits.** It is drawn at its displayed size: a picture with transparency as PNG at most 192 px on the longest
+  side (never JPEG, which would replay its transparent pixels as black), any other as JPEG at quality 0.45 at most
+  384 px. One larger than 48 KiB is tried once at half the size and otherwise left as a URL. The SDK keeps up to 128
+  pictures for the next snapshots (the one used longest ago makes room), adds at most 4 MiB of them to a session's
+  recording and 128 KiB to a segment (below), and spends at most 16 ms on them per snapshot; what is left is added
+  at the next snapshot.
+
+The browser has no network type check: `"wifi"` behaves like the mobile SDKs on a metered network. Session events
 carry `traceway.replay.images` (the policy that applies, ceiling included) and `traceway.replay.image_bytes`.
 
 With `"always"`, a replay segment holds at most 128 KiB (131,072 characters) of these copies, counting every
-occurrence of a copy in a snapshot or update. A segment that would go over it loses the copies and nothing else:
+occurrence of a copy in its snapshot. A segment that would go over it loses the copies and nothing else:
 the URL references (`src`, `srcset`, `poster`, SVG `href`) stay, so that segment replays exactly as it would under
 `"wifi"`. A partial clip already queued for an earlier exception keeps the copies it held at the time. The next
 segment starts with its own allowance.
@@ -730,8 +752,9 @@ What differs:
   known and the path otherwise (the apps name a screen by its path or class and put the template in
   `app.screen.route`), `viewport` is in CSS pixels, and the first screen's time counts from `init()`.
   `replay.images`: `"wifi"` records URL references and never pixels, since the browser has no reliable network
-  type; `"always"` adds small copies of same-origin pictures, up to 128 KiB a segment, past which that segment
-  keeps the URL references only; `"off"` blanks pictures as on the apps. The
+  type; `"always"` adds small copies of the pictures the SDK may read (the page's own origin, and other origins whose
+  server allows CORS), up to 128 KiB a segment, past which that segment keeps the URL references only; `"off"`
+  blanks pictures as on the apps. The
   `replayImages` ceiling works as on the apps. `maskAllInputs` is a collection setting here, and a local `true` is a
   floor no rule lowers; the apps have no local switch (inputs are masked unless a rule says otherwise).
 

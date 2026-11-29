@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
-import { gunzipSync } from "node:zlib";
+import { crc32, deflateSync, gunzipSync } from "node:zlib";
 import { createHash } from "node:crypto";
 import { chromium, expect } from "@playwright/test";
 import { encodeServerToAgent } from "../packages/opamp/dist/index.mjs";
@@ -102,6 +102,47 @@ const server = createServer(async (req, res) => {
 });
 await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
 const origin = `http://127.0.0.1:${server.address().port}`;
+
+/** An opaque RGB PNG of one colour. */
+const png = (width, height, rgb) => {
+  const chunk = (type, data) => {
+    const out = Buffer.alloc(12 + data.length);
+    out.writeUInt32BE(data.length, 0);
+    out.write(type, 4, "latin1");
+    data.copy(out, 8);
+    out.writeUInt32BE(crc32(out.subarray(4, 8 + data.length)), 8 + data.length);
+    return out;
+  };
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(width, 0);
+  header.writeUInt32BE(height, 4);
+  header[8] = 8;
+  header[9] = 2;
+  const row = Buffer.concat([Buffer.from([0]), Buffer.from(Array.from({ length: width }, () => rgb).flat())]);
+  return Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    chunk("IHDR", header),
+    chunk("IDAT", deflateSync(Buffer.concat(Array.from({ length: height }, () => row)))),
+    chunk("IEND", Buffer.alloc(0)),
+  ]);
+};
+/** Picture servers on other origins than the page: one sends CORS headers, as many CDNs do, one does not. */
+const pictureServer = async (cors) => {
+  const requests = [];
+  const picture = png(120, 80, cors ? [20, 120, 220] : [220, 120, 20]);
+  const host = createServer((req, res) => {
+    requests.push({ path: req.url, origin: req.headers.origin ?? null });
+    res.setHeader("Content-Type", "image/png");
+    // Every load reaches the server, so the test can count them.
+    res.setHeader("Cache-Control", "no-store");
+    if (cors) res.setHeader("Access-Control-Allow-Origin", "*");
+    res.end(picture);
+  });
+  await new Promise((resolve) => host.listen(0, "127.0.0.1", resolve));
+  return { host, requests, origin: `http://127.0.0.1:${host.address().port}` };
+};
+const corsPictures = await pictureServer(true);
+const plainPictures = await pictureServer(false);
 const browser = await chromium.launch({ headless: true });
 const context = await browser.newContext();
 const page = await context.newPage();
@@ -355,8 +396,6 @@ try {
           const tab = await photoContext.newPage();
           await tab.goto(origin);
           const session = await tab.evaluate(async (count) => {
-            Traceway.init({ token: "browser", baseUrl: location.origin, collection: { replay: { images: "always" } } });
-            await Traceway.refreshConfig();
             const canvas = document.createElement("canvas");
             canvas.width = canvas.height = 256;
             const ctx = canvas.getContext("2d");
@@ -386,6 +425,10 @@ try {
               document.body.append(img);
               await new Promise(requestAnimationFrame);
             }
+            // Copies go into snapshots only: the first one has these pictures.
+            Traceway.init({ token: "browser", baseUrl: location.origin, collection: { replay: { images: "always" } } });
+            await Traceway.refreshConfig();
+            await new Promise((resolve) => setTimeout(resolve, 300));
             if (count > 1) await lazyImage("lazy-after-cap");
             Traceway.captureException(new Error("image allowance fixture"));
             await Traceway.flush();
@@ -422,6 +465,142 @@ try {
         }
       }
     } finally {
+      document = previousConfig;
+    }
+  });
+  await check("real Chromium copies pictures of another origin whose server allows CORS, and keeps the others' URLs (web-002)", async () => {
+    const previousConfig = document;
+    document = { replay: { images: "always" } };
+    const pictureContext = await browser.newContext();
+    try {
+      const tab = await pictureContext.newPage();
+      tab.on("pageerror", (error) => errors.push(error.message));
+      await tab.goto(origin);
+      await tab.evaluate(async ({ allowed, refused }) => {
+        for (const [alt, src] of [["cors-allowed", allowed], ["cors-refused", refused]]) {
+          const img = new Image();
+          img.alt = alt;
+          img.src = src;
+          await img.decode();
+          document.body.append(img);
+        }
+        Traceway.init({ token: "browser", baseUrl: location.origin, collection: { replay: { images: "always" } } });
+        await Traceway.refreshConfig();
+      }, { allowed: `${corsPictures.origin}/photo.png`, refused: `${plainPictures.origin}/photo.png` });
+      // The SDK loads each picture once more in CORS mode, which sends an Origin header; the page's own load did not.
+      const corsReads = (server) => server.requests.filter((request) => request.origin === origin && request.path.endsWith(".png"));
+      for (const start = Date.now(); Date.now() - start < 10_000; await tab.waitForTimeout(50))
+        if (corsReads(corsPictures).length && corsReads(plainPictures).length) break;
+      await tab.waitForTimeout(300);
+      // A refused origin is not asked again: the browser logs every refused request on the console. A picture the
+      // page adds gets its copy at the next snapshot, here the one a restart of the recorder takes.
+      await tab.evaluate(async (src) => {
+        const img = new Image();
+        img.alt = "cors-refused-later";
+        img.src = src;
+        await img.decode();
+        document.body.append(img);
+      }, `${plainPictures.origin}/later.png`);
+      document = { replay: { images: "always", maskAllInputs: false } };
+      await tab.evaluate(() => Traceway.refreshConfig());
+      await tab.waitForTimeout(1000);
+      const session = await tab.evaluate(async () => {
+        Traceway.captureException(new Error("cross-origin pictures"));
+        await Traceway.flush();
+        return Traceway.currentSessionId();
+      });
+      const clip = recordings.filter((segment) => segment.sessionId === session);
+      assert(clip.length > 0, "expected a replay clip");
+      const images = [];
+      const walk = (node) => {
+        if (node?.tagName === "img") images.push(node);
+        for (const child of node?.childNodes ?? []) walk(child);
+      };
+      for (const event of clip.flatMap((segment) => segment.events)) {
+        if (event.type === 2) walk(event.data.node);
+        if (event.type === 3 && event.data.source === 0) for (const add of event.data.adds) walk(add.node);
+      }
+      const byAlt = (alt) => images.filter((node) => node.attributes.alt === alt);
+      assert(byAlt("cors-allowed").length > 0 && byAlt("cors-refused").length > 0 && byAlt("cors-refused-later").length > 0);
+      assert(
+        clip.some((segment) => segment.events.some((event) => event.type === 2 && JSON.stringify(event).includes('"alt":"cors-refused-later"'))),
+        "the restarted recording's snapshot has the later picture",
+      );
+      for (const node of byAlt("cors-allowed")) {
+        assert.match(String(node.attributes.rr_dataURL), /^data:image\/(jpeg|png);base64,/, "no copy of a picture whose server allows CORS");
+        assert.equal(node.attributes.src, `${corsPictures.origin}/photo.png`);
+      }
+      for (const node of [...byAlt("cors-refused"), ...byAlt("cors-refused-later")]) {
+        assert.equal(node.attributes.rr_dataURL, undefined);
+        assert.match(String(node.attributes.src), new RegExp("^" + plainPictures.origin));
+      }
+      assert(corsReads(corsPictures).length >= 1);
+      assert.deepEqual(
+        plainPictures.requests.filter((request) => request.path.endsWith(".png")),
+        [
+          { path: "/photo.png", origin: null },
+          { path: "/photo.png", origin },
+          { path: "/later.png", origin: null },
+        ],
+        "the page's two loads and one CORS read",
+      );
+      // The page's own images are as the page made them.
+      assert.deepEqual(
+        await tab.evaluate(() => [...document.images].map((img) => [img.alt, img.crossOrigin, img.complete && img.naturalWidth > 0])),
+        [["cors-allowed", null, true], ["cors-refused", null, true], ["cors-refused-later", null, true]],
+      );
+    } finally {
+      await pictureContext.close();
+      document = previousConfig;
+    }
+  });
+  await check("a replay opened at its end keeps what the page added after the snapshot next to a picture", async () => {
+    // rrweb's player rebuilds the nodes a mutation adds in its virtual DOM when it seeks, where an <img> with
+    // rr_dataURL throws, and the rest of that mutation is lost. The dashboard opens a replay at its last frame.
+    const previousConfig = document;
+    document = { replay: { images: "always" } };
+    const seekContext = await browser.newContext();
+    try {
+      const tab = await seekContext.newPage();
+      tab.on("pageerror", (error) => errors.push(error.message));
+      await tab.goto(origin);
+      const session = await tab.evaluate(async () => {
+        Traceway.init({ token: "browser", baseUrl: location.origin, collection: { replay: { images: "always" } } });
+        await Traceway.refreshConfig();
+        // Recording, with its first snapshot taken.
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        const canvas = document.createElement("canvas");
+        canvas.width = 120;
+        canvas.height = 80;
+        const context = canvas.getContext("2d");
+        context.fillStyle = "#3a7";
+        context.fillRect(0, 0, 120, 80);
+        const img = new Image();
+        img.alt = "added-picture";
+        img.src = URL.createObjectURL(await new Promise((resolve) => canvas.toBlob(resolve, "image/png")));
+        await img.decode();
+        const card = document.createElement("section");
+        card.append(img, Object.assign(document.createElement("p"), { textContent: "added-after-snapshot" }));
+        document.body.append(card);
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        Traceway.captureException(new Error("open the replay at its end"));
+        await Traceway.flush();
+        return Traceway.currentSessionId();
+      });
+      const events = recordings.filter((segment) => segment.sessionId === session).flatMap((segment) => segment.events);
+      assert(JSON.stringify(events).includes("added-after-snapshot"), "the added card was not recorded");
+      const playback = await seekContext.newPage();
+      await playback.addScriptTag({ url: origin + "/rrweb.js" });
+      const frame = await playback.evaluateHandle((events) => {
+        const player = new rrweb.Replayer(events, { root: document.body, showWarning: false });
+        player.pause(events.at(-1).timestamp - events[0].timestamp + 1);
+        return player.iframe;
+      }, events);
+      const replay = await frame.asElement().contentFrame();
+      await expect(replay.getByText("added-after-snapshot")).toBeVisible();
+      await expect(replay.locator('img[alt="added-picture"]')).toHaveCount(1);
+    } finally {
+      await seekContext.close();
       document = previousConfig;
     }
   });
@@ -1097,5 +1276,6 @@ try {
   console.log("Browser regression checks passed.");
 } finally {
   await browser.close();
-  await new Promise((resolve) => server.close(resolve));
+  for (const host of [server, corsPictures.host, plainPictures.host])
+    await new Promise((resolve) => host.close(resolve));
 }

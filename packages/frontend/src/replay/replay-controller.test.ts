@@ -9,7 +9,13 @@ vi.mock("@rrweb/record", () => {
         emit = null;
       };
     }),
-    { takeFullSnapshot: vi.fn() },
+    {
+      // As rrweb does: a Meta and a FullSnapshot, stamped when they are emitted.
+      takeFullSnapshot: vi.fn(() => {
+        emit?.({ type: 4, timestamp: Date.now(), data: {} });
+        emit?.({ type: 2, timestamp: Date.now(), data: {} });
+      }),
+    },
   );
   return { record };
 });
@@ -68,16 +74,18 @@ describe("ReplayController", () => {
     const { replay, session } = setup(transport);
     const exposed = vi.spyOn(ReplaySegmentImages.prototype, "expose");
     try {
-      await started(replay, "buffer");
+      // Streaming, a clip is the in-progress segment as it stands, which keeps recording.
+      await started(replay, "stream");
       const now = Date.now();
       emit!({ type: 2, timestamp: now - SEGMENT_MS - 1 });
-      emit!({ type: 2, timestamp: now });
+      // Fills segment 0, which streams; the in-progress one starts with the next snapshot.
+      emit!({ type: 3, timestamp: now });
       replay.flush(60_000, "first");
-      expect(replay.lastFlushSegments).toBe(1);
+      expect(replay.lastFlushSegments).toBe(0);
       expect(exposed).not.toHaveBeenCalled();
       acceptPartial = true;
       replay.flush(60_000, "second");
-      expect(replay.lastFlushSegments).toBe(2);
+      expect(replay.lastFlushSegments).toBe(1);
       expect(exposed).toHaveBeenCalledOnce();
     } finally {
       exposed.mockRestore();
@@ -98,6 +106,72 @@ describe("ReplayController", () => {
       sessionId: session.currentId(),
       segmentIndex: 0,
     });
+    replay.stop();
+    session.stop();
+  });
+
+  it("streaming, uploads an exception's clip on its own: the segment it is part of never overwrites it", async () => {
+    // The server stores a segment under its session and index: an upload under the index of the segment in progress
+    // is replaced when that segment completes, and the exception would show the whole segment.
+    const exceptionId = "0195f2a0-0000-7000-8000-00000000c11b";
+    const { sent, session, replay } = setup();
+    await started(replay, "stream");
+    const t0 = Date.now();
+    emit!({ type: 4, timestamp: t0, data: {} });
+    emit!({ type: 2, timestamp: t0, data: {} });
+    emit!({ type: 3, timestamp: t0 + 1_000, data: { source: 2 } });
+    replay.flush(30_000, exceptionId);
+    expect(sent).toHaveLength(1);
+    const [clip] = sent[0]!;
+    expect(clip).toEqual({
+      exceptionId,
+      events: [
+        { type: 4, timestamp: t0, data: {} },
+        { type: 2, timestamp: t0, data: {} },
+        { type: 3, timestamp: t0 + 1_000, data: { source: 2 } },
+      ],
+      startedAt: new Date(t0).toISOString(),
+      endedAt: new Date(t0 + 1_000).toISOString(),
+    });
+
+    emit!({ type: 3, timestamp: t0 + 2_000, data: { source: 2 } });
+    emit!({ type: 3, timestamp: t0 + SEGMENT_MS, data: { source: 2 } });
+    expect(sent).toHaveLength(2);
+    const [segment] = sent[1]!;
+    expect(segment).toMatchObject({ sessionId: session.currentId(), segmentIndex: 0 });
+    expect(segment!.exceptionId).toBeUndefined();
+    expect(segment!.events).toHaveLength(5);
+    // The clip took no index: the segments' indices stay 0, 1, 2…
+    emit!({ type: 3, timestamp: Date.now() + 2 * SEGMENT_MS, data: { source: 2 } });
+    expect(sent[2]![0]).toMatchObject({ sessionId: session.currentId(), segmentIndex: 1 });
+    replay.stop();
+    session.stop();
+  });
+
+  it("buffering, a second clip within the lookback never rewrites the first exception's upload", async () => {
+    // The server stores a session's segment as sessions/<session>/<index>.json: an index sent twice is rewritten.
+    const { sent, session, replay } = setup();
+    await started(replay, "buffer");
+    const t0 = Date.now();
+    emit!({ type: 3, timestamp: t0, data: { source: 2, note: "before A" } });
+    replay.flush(30_000, "exception-a");
+    emit!({ type: 3, timestamp: t0 + 1_000, data: { source: 2, note: "before B" } });
+    replay.flush(30_000, "exception-b");
+    // The segment in progress fills up and is kept, then a third clip.
+    emit!({ type: 3, timestamp: t0 + SEGMENT_MS + 2_000, data: { source: 2, note: "before C" } });
+    replay.flush(60_000, "exception-c");
+
+    const key = (segment: RecordingSegment) => `${segment.sessionId}/${segment.segmentIndex}`;
+    const keys = sent.flat().map(key);
+    expect(new Set(keys).size).toBe(keys.length);
+    expect(sent.flat().every((segment) => segment.sessionId === session.currentId())).toBe(true);
+    const first = sent[0]!.find((segment) => segment.exceptionId === "exception-a")!;
+    expect(JSON.stringify(first.events)).toContain("before A");
+    expect(JSON.stringify(first.events)).not.toContain("before B");
+    // Each clip after the first starts from its own snapshot.
+    for (const clip of sent.slice(1).flat()) expect(clip.events.slice(0, 2).map((e: any) => e.type)).toEqual([4, 2]);
+    expect(JSON.stringify(sent[1])).toContain("before B");
+    expect(JSON.stringify(sent[2])).toContain("before C");
     replay.stop();
     session.stop();
   });
@@ -125,10 +199,11 @@ describe("ReplayController", () => {
       exceptionId: "0195f2a0-0000-7000-8000-00000000abcd",
     });
 
-    emit!({ type: 3, timestamp: t0 + SEGMENT_MS + 1 });
+    // The flush ended segment 1; segment 2 starts from a new snapshot, fills up and is kept. What went up before
+    // does not go up again.
+    emit!({ type: 3, timestamp: Date.now() + SEGMENT_MS + 1 });
     replay.flush(60_000);
-    expect(sent[1]!.some((segment) => segment.segmentIndex === 0)).toBe(true);
-    expect(sent[1]!.some((segment) => segment.segmentIndex === 1)).toBe(true);
+    expect(sent[1]!.map((segment) => segment.segmentIndex)).toEqual([2, 3]);
     replay.stop();
     session.stop();
   });
