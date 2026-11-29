@@ -22,13 +22,14 @@ const args = Object.fromEntries(
 const out = path.resolve(args.out ?? "review");
 fs.mkdirSync(out, { recursive: true });
 
+// `without`: texts of the screens that follow and keep this one's text on screen.
 const MOMENTS = [
   { name: "01-home", text: "Browse the catalog" },
-  { name: "02-catalog", text: "Product 1" },
+  { name: "02-catalog", text: "Product 2", without: ["Buy now"] },
   { name: "03-product", text: "Buy now" },
-  { name: "04-checkout", text: "Send as a gift" },
+  { name: "04-checkout", text: "Not paid yet", without: ["Confirm payment"] },
   { name: "05-confirm", text: "Confirm payment" },
-  { name: "06-failed", text: "Payment failed" },
+  { name: "06-failed", text: "Payment failed", without: ["Confirm payment"] },
   { name: "07-diagnostics", text: "Handled exception" },
 ];
 const SETTLE_MS = 600;
@@ -41,15 +42,37 @@ if (!Array.isArray(events) || events.length < 2) {
 }
 const { frames } = play(events);
 const first = events[0].timestamp;
+const realFile = (name) => args.real && path.join(path.resolve(args.real), `${name}.png`);
 const moments = MOMENTS.map((moment) => {
-  // The last frame of the first stretch in which the text is on screen: the screen as it settled.
-  let frame = null;
+  // The first stretch of frames in which this screen is the one on screen.
+  const stretch = [];
+  let endsAt = Infinity;
   for (const candidate of frames) {
-    const shown = candidate.texts.some((text) => text.toLowerCase().includes(moment.text.toLowerCase()));
-    if (shown) frame = candidate;
-    else if (frame) break;
+    const has = (wanted) => candidate.texts.some((text) => text.toLowerCase().includes(wanted.toLowerCase()));
+    if (has(moment.text) && !(moment.without ?? []).some(has)) stretch.push(candidate);
+    else if (stretch.length > 0) {
+      endsAt = candidate.timestamp;
+      break;
+    }
   }
-  return frame ? { ...moment, offsetMs: frame.timestamp - first + SETTLE_MS } : { ...moment, offsetMs: null };
+  if (stretch.length === 0) return { ...moment, offsetMs: null };
+  // The moment the device's screenshot was written, when the file still says so and the clocks agree. Else the
+  // frame that stayed longest: the screen at rest, not a frame of the animation it came or went with.
+  const real = realFile(moment.name);
+  const taken = real && fs.existsSync(real) ? fs.statSync(real).mtimeMs : null;
+  if (taken !== null && taken > stretch[0].timestamp && taken < endsAt)
+    return { ...moment, offsetMs: Math.round(taken - first), by: "screenshot time" };
+  let rest = stretch[0];
+  let longest = -1;
+  stretch.forEach((frame, i) => {
+    const until = i + 1 < stretch.length ? stretch[i + 1].timestamp : Math.min(endsAt, frame.timestamp + 10_000);
+    if (until - frame.timestamp > longest) {
+      longest = until - frame.timestamp;
+      rest = frame;
+    }
+  });
+  const at = rest.timestamp + Math.max(0, Math.min(SETTLE_MS, longest - 1));
+  return { ...moment, offsetMs: Math.round(at - first), by: "at rest" };
 });
 const meta = events.find((event) => event.type === 4)?.data ?? { width: 360, height: 780 };
 
@@ -102,7 +125,7 @@ const warnings = await tab.evaluate(() => window.warnings ?? []);
 await browser.close();
 
 for (const moment of rendered) {
-  const real = args.real && path.join(path.resolve(args.real), `${moment.name}.png`);
+  const real = realFile(moment.name);
   if (real && fs.existsSync(real)) {
     fs.copyFileSync(real, path.join(out, `real-${moment.name}.png`));
     moment.real = `real-${moment.name}.png`;
