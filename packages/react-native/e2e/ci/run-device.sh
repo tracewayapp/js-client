@@ -37,7 +37,7 @@ fi
 
 # Maestro versions differ in where a flow's screenshots land: beside the flow, in the directory it ran in or
 # under its own output directory.
-find "$E2E" "$OUT" "$HOME/.maestro/tests" -name '[0-9][0-9]-*.png' -newer "$OUT/env.sh" 2>/dev/null |
+{ find "$E2E" "$OUT" "$HOME/.maestro/tests" -name '[0-9][0-9]-*.png' -newer "$OUT/env.sh" 2>/dev/null || true; } |
   while read -r shot; do
     [ "$(dirname "$shot")" = "$OUT/screens" ] || cp "$shot" "$OUT/screens/" || true
   done
