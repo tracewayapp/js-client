@@ -1,0 +1,96 @@
+# The journey of the end-to-end run, for Maestro (https://maestro.mobile.dev), the same on Android and iOS:
+# home → catalog → a product → checkout (typing, a switch, a dialog, a failed payment, a handled error) →
+# diagnostics → background. Elements are found by the demo app's testIDs. After each screen settles a screenshot
+# of the device is saved under the name `render-replay.mjs` gives the replay's picture of the same moment.
+appId: com.tracewayapp.rndemo
+---
+- launchApp:
+    clearState: true
+- extendedWaitUntil:
+    visible: "Browse the catalog"
+    timeout: 60000
+- waitForAnimationToEnd
+- takeScreenshot: screens/01-home
+
+- tapOn:
+    id: "open-catalog"
+- assertVisible: "Product 1"
+- waitForAnimationToEnd
+- takeScreenshot: screens/02-catalog
+- scrollUntilVisible:
+    element:
+      id: "product-9"
+    direction: DOWN
+- scrollUntilVisible:
+    element:
+      id: "product-1"
+    direction: UP
+
+- tapOn:
+    id: "product-1"
+- assertVisible: "Buy now"
+- waitForAnimationToEnd
+- takeScreenshot: screens/03-product
+
+- tapOn:
+    id: "buy-now"
+- assertVisible: "Card number"
+- tapOn:
+    id: "name-input"
+- inputText: "Ada E2E"
+- tapOn:
+    id: "card-input"
+- inputText: "4111111111111111"
+- hideKeyboard
+- tapOn:
+    id: "gift-switch"
+- waitForAnimationToEnd
+- takeScreenshot: screens/04-checkout
+
+- tapOn:
+    id: "pay"
+- assertVisible: "Confirm payment"
+- waitForAnimationToEnd
+- takeScreenshot: screens/05-confirm
+- tapOn:
+    id: "confirm-pay"
+- extendedWaitUntil:
+    visible: "Payment failed"
+    timeout: 20000
+- waitForAnimationToEnd
+- takeScreenshot: screens/06-failed
+
+- tapOn:
+    id: "handled-error"
+- assertVisible: "Handled error reported"
+
+- tapOn:
+    id: "back"
+- tapOn:
+    id: "back"
+- tapOn:
+    id: "back"
+- assertVisible: "Browse the catalog"
+- tapOn:
+    id: "open-diagnostics"
+- assertVisible: "Handled exception"
+- waitForAnimationToEnd
+- takeScreenshot: screens/07-diagnostics
+- tapOn:
+    id: "diag-breadcrumbs"
+- assertVisible: "message, log line, action and event recorded"
+- tapOn:
+    id: "diag-fetch-ok"
+- extendedWaitUntil:
+    visible: "GET /status/200 answered 200"
+    timeout: 20000
+- tapOn:
+    id: "diag-flush"
+- extendedWaitUntil:
+    visible: "flushed"
+    timeout: 20000
+
+# One more streamed segment, then the background: the session uploads what it has.
+- waitForAnimationToEnd:
+    timeout: 12000
+- pressKey: Home

@@ -3,9 +3,8 @@
 ## Version 2
 
 2.x rebuilds the browser SDK (`@tracewayapp/frontend`) on OpenTelemetry and lets the Traceway server decide, per group
-of clients, what each one sends. Everything below this section describes 1.x and the packages 2.x leaves unchanged
-(`react-native` still speaks the native `/api/report` protocol and builds against the 1.x types `@tracewayapp/core`
-keeps exporting).
+of clients, what each one sends. Since 2.1 `@tracewayapp/react-native` runs the same pipeline, with session replay from
+the native Android and iOS SDKs; see [React Native](#react-native-21). Everything below this section describes 1.x.
 
 ### Transport
 
@@ -227,7 +226,8 @@ events only when a rule, trigger or capture asks.
   `setMetricDimension(key, value)`. Custom names are
   lowercase dotted and cannot start with `browser.`, `app.`, `traceway.` or `custom.`; two dimensions at most.
 
-React Native has none of this: it does not speak OpAMP and sends no performance measurements.
+React Native has none of the browser measurements. It uploads its own aggregates (`app.session`, `app.request.*` and
+the app's `metric()`/`count()`), see [React Native](#react-native-21).
 
 ### Settings, triggers and captures
 
@@ -278,7 +278,7 @@ started makes this tab upload its own lookback once (`traceway:local-captures-fl
 
 Browser options accept `telemetry: { url?, headers?, logs?, traces?, metrics? }`. A base URL appends `/v1/logs`, `/v1/traces`, and `/v1/metrics`; per-signal `{ url, headers }` overrides use complete URLs. Unspecified signals retain their Traceway destination. External requests never inherit the Traceway token. When logs are redirected, `RoutingLogExporter` partitions the final enriched records: exceptions, message issues, and control/session metadata use a separate Traceway batch processor and durable queue; ordinary logs use the external exporter. Restored batches follow the same routing. OpAMP and replay remain on the Traceway server (`baseUrl`). Instrumentation excludes both destinations. Log/span persistence and pending metric batches are scoped by destination, preventing a collector change from forwarding previously queued telemetry to the new platform.
 
-`init({ telemetry, collection, ...options })` starts standalone mode, without a `token`. It requires a telemetry base or all three signal endpoints and forces OpAMP, replay uploads, and session metadata off. Local session IDs still support sampling and correlation. `collection` is merged into the built-in defaults before constructing `ControlState`; remote overlays, when enabled in connected mode, are applied on top, and developer ceilings are applied last. `remoteConfig: false` skips both cached configuration and polling. The browser framework wrappers run standalone the same way, with `telemetry` in their `options` and no `token`. React Native remains on its separate native transport.
+`init({ telemetry, collection, ...options })` starts standalone mode, without a `token`. It requires a telemetry base or all three signal endpoints and forces OpAMP, replay uploads, and session metadata off. Local session IDs still support sampling and correlation. `collection` is merged into the built-in defaults before constructing `ControlState`; remote overlays, when enabled in connected mode, are applied on top, and developer ceilings are applied last. `remoteConfig: false` skips both cached configuration and polling. The browser framework wrappers run standalone the same way, with `telemetry` in their `options` and no `token`. React Native has no `telemetry` option: it sends to Traceway only.
 
 ### Breadcrumbs
 
@@ -380,6 +380,74 @@ change restarts rrweb
 like an input-masking change. `clampToCeilings` holds `replay.images` at the `replayImages` option
 (`Ceilings.replayImages`, `off` when the replay ceiling is off) and keeps `maskAllInputs` on when the page set
 `collection.replay.maskAllInputs: true` (`Ceilings.maskAllInputs`), so no remote overlay goes past either.
+
+### React Native (2.1)
+
+`@tracewayapp/react-native` is the browser pipeline with React Native's sources of telemetry in front of it and a
+native recorder behind it.
+
+**Shared code, not a copy.** `packages/react-native/src/pipeline.ts` re-exports the modules of `packages/frontend/src`
+that need no browser: `otel/router.ts` (`TelemetryRouter`, `ControlLogProcessor`, `ControlSpanProcessor`),
+`otel/events.ts`, `persistence/otlp-json.ts`, `error-limiter.ts`, `screen-state.ts`. tsup bundles them into the React
+Native build, so a change to the router is a change to both SDKs; nothing of `frontend` is a dependency of the
+published package. One module is swapped: `frontend/src/persistence/otlp-serialize.ts` turns records into OTLP JSON
+through `@opentelemetry/otlp-transformer`'s index and a `TextDecoder`; `react-native/src/otel/otlp-serialize.ts` makes
+the same JSON from the transformer's JSON half alone (deep imports of the exactly pinned version), without
+`TextDecoder` and without the protobuf serializers. `build-plugins.ts` holds the one rule both the bundler (esbuild,
+`tsup.config.ts`) and the tests (Vite, `vitest.config.ts`) apply; `otel/otlp-serialize.test.ts` asserts both
+serializers produce the same JSON. A module added to `pipeline.ts` must not touch `window`, `document` or storage
+at import time.
+
+**What is React Native's own** (`packages/react-native/src`):
+
+- `client.ts` (`TracewayReactNativeClient`): the orchestration `frontend/src/client.ts` does for a page, for an app:
+  resource, providers, settings, triggers, captures (remote and local, kept across runs), OpAMP, health records,
+  session events. Methods keep the browser client's names.
+- `instrumentation/`: `errors.ts` (`ErrorUtils` handler; a fatal error in a release build waits for `flush()` up to
+  2 s before the previous handler ends the app; Hermes' rejection tracker), `console.ts`, `network.ts` (CLIENT spans
+  from `XMLHttpRequest.prototype.open/send`: React Native's `fetch` is a polyfill over it, so wrapping `fetch` too
+  would record every request twice).
+- `interaction.ts`: there is no context manager that follows promises in React Native, so "inside `run()`" is the
+  synchronous part of the callback; a stack of running interaction spans gives request spans their parent.
+- `session/session-manager.ts`: the mobile rules (Android's `SessionManager`): inactivity is counted while the app
+  is in the background; in the foreground the 30 s check counts as activity.
+- `otel/transport.ts`: OTLP/HTTP JSON over `fetch`, gzipped with fflate, one request at a time per endpoint, retried
+  after 5/30/120 s, 50 requests kept in memory. There is no outbox on disk.
+- `otel/binary-fetch.ts`: the OpAMP exchange over `XMLHttpRequest` with `responseType = "arraybuffer"`, because
+  `Response.arrayBuffer()` is not there on every React Native version.
+- `metrics/metrics-recorder.ts`: `core`'s `MetricAggregator` and `encodeMetrics` with the mobile metric names.
+- `storage.ts`: the instance id, the cached settings, the session, trigger progress and captures live in the native
+  module's key-value store (SharedPreferences, UserDefaults), read synchronously once per key; in memory without the
+  module.
+- `platform.ts`: every use of `react-native`, and the native module's contract (`TracewayNativeModule`).
+
+**Replay.** `replay/replay-controller.ts` (`NativeReplayController`) holds no frames. It tells the native module
+(`TracewayReactNative`) the session (`replaySetSession`), the settings (`replayApply`: mode, `maxAgeMs`,
+`sessionSampled`, `maskAllInputs`, `images`), the screen name (`replaySetScreen`) and when to upload a clip
+(`replayFlush(lookbackMs, exceptionId, fatal)`); the state is held until `replayStart` has resolved and sent once.
+The native side is the headless engine `TracewayReplay` both native SDKs expose in 2.1.0: their `WireframeRecorder`,
+`ReplayController`, `RecordingsTransport` and `CollectionBudget`, without the rest of the SDK. It owns the segment
+index per session, the upload to `/api/recordings`, the picture and collection budgets and the foreground/background
+handling. `replayStats` returns its counters, which session events and `traceway.collection.health` add to the
+JavaScript side's own. `traceway.replay.status` on an exception is `requested` when the recorder was asked for the
+clip, `buffer_unavailable` when it was not running yet, `disabled` when replay is off or the module is missing.
+
+- Android (`packages/react-native/android`): Kotlin module on `com.tracewayapp:traceway`; a `TracewayViewDescriber`
+  tells the SDK's capture what React Native's own views show (text a view draws itself, Fresco's bitmaps, the
+  backgrounds and clipping of `ReactViewGroup`).
+- iOS (`packages/react-native/ios`): the module (`TracewayReactNative.swift`, `.m`) on the traceway-ios Swift
+  package, which `TracewayReactNative.podspec` declares with React Native's `spm_dependency` (the SDK has no pod).
+  The module uses the SDK's public API only. React Native's views are recognized by class name inside the SDK's
+  `WireframeCapture`.
+- Masks are the native markers: `testID` becomes the view tag on Android and `accessibilityIdentifier` on iOS, so
+  `testID="traceway-mask"` is all `<TracewayMask>` renders.
+
+**Tests.** `npm test -- --project react-native` runs the units in Node with `test/react-native-stub.ts` standing in
+for `react-native` and `test/fake-native.ts` for the native module. `packages/react-native/e2e` is the device run:
+`flow.yaml` (Maestro), `verify.mjs` (reads the run back from a Traceway instance), `render-replay.mjs` (the stored
+replay in Chromium next to device screenshots), and `node-smoke/` (the built package in Node against a real server,
+with a stand-in recorder). `.github/workflows/react-native-e2e.yml` runs it on an Android emulator and an iOS
+Simulator.
 
 ### Tests
 

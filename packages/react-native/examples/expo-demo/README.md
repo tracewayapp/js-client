@@ -8,18 +8,19 @@
 
 # Traceway Expo Demo
 
-A throwaway Expo app that exercises every capture path of [`@tracewayapp/react-native`](https://www.npmjs.com/package/@tracewayapp/react-native): caught/uncaught throws, render errors inside a `TracewayErrorBoundary` (deprecated, still exported), automatic `fetch` capture, manual `captureMessage` / `recordAction` / `setDeviceAttributes`, and explicit `flush()`. It also has a button for the one path the SDK does not cover, an unhandled promise rejection.
+A small shop that exercises [`@tracewayapp/react-native`](https://www.npmjs.com/package/@tracewayapp/react-native): a home screen, a scrolling catalog with pictures, a product page, a checkout form (text inputs, a switch, a dialog, masked content) and a diagnostics screen with one button per kind of telemetry. The same app is what the SDK's end-to-end run drives ([`e2e/`](../../e2e)).
 
-Built against **Expo SDK 54** (React 19.1, React Native 0.81, New Architecture on by default). The app depends on the workspace copy of the SDK (`file:../..`), which is `@tracewayapp/react-native` 2.1.0: the same API, options and native `/api/report` transport as 1.x.
+Built against **Expo SDK 54** (React 19.1, React Native 0.81, new architecture). It depends on the workspace copy of the SDK (`file:../..`).
 
 ## Run it
 
-From the **monorepo root**, build the two workspace packages the app loads. `@tracewayapp/core` goes first because the React Native package imports it:
+Session replay is a native module, so the app needs a **development build**: Expo Go runs it too, but records no screen.
+
+From the **monorepo root**, build the workspace packages the app loads:
 
 ```bash
 npm install
-npm run build --workspace=@tracewayapp/core
-npm run build --workspace=@tracewayapp/react-native
+npm run build --workspace=@tracewayapp/core --workspace=@tracewayapp/opamp --workspace=@tracewayapp/react-native
 ```
 
 Then in this directory:
@@ -27,40 +28,44 @@ Then in this directory:
 ```bash
 cd packages/react-native/examples/expo-demo
 npm install
-TRACEWAY_DSN="<your-token>@https://cloud.tracewayapp.com/api/report" npx expo start --clear
+TRACEWAY_TOKEN="<your project token>" npx expo run:android     # or: npx expo run:ios
 ```
 
-`TRACEWAY_DSN` is the connection string from your project's **Connection** page, used as it is: the SDK posts to that exact URL, so keep the `/api/report` path. `app.config.ts` reads the variable when Expo starts and passes it to the app through `extra.tracewayDsn`, so restart `expo start` after changing it.
+`TRACEWAY_TOKEN` is the token from your project's **Connection** page. `app.config.ts` reads the environment when the app is built and compiles the values in, so build again after changing them.
 
-For a self-hosted server, use its address instead of `https://cloud.tracewayapp.com`. If `TRACEWAY_DSN` is not set, the app falls back to a placeholder token that the server rejects — the buttons still fire so you can verify the UI.
+| Variable | What it does |
+|---|---|
+| `TRACEWAY_TOKEN` | The project token. Without it the app runs and sends nothing |
+| `TRACEWAY_URL` | A Traceway server of your own, e.g. `http://10.0.2.2:8082` from an Android emulator or `http://127.0.0.1:8082` from an iOS Simulator. Empty: Traceway Cloud |
+| `TRACEWAY_ALLOW_HTTP=1` | Lets a release build talk plain HTTP (a server on your workstation) |
+| `TRACEWAY_RECORD_ALL=1` | Streams the replay and breadcrumbs of every session, instead of keeping them for errors |
+| `TRACEWAY_DEMO_FIXTURE_URL` | Where the demo's own requests go; default `https://httpbin.org` |
+| `TRACEWAY_E2E_RUN` | Sets the `e2e.run` attribute on the session, which the end-to-end run finds it by |
+| `TRACEWAY_ANDROID_DIR` | A checkout of [traceway-android](https://github.com/tracewayapp/traceway-android) to build the recorder from, instead of `com.tracewayapp:traceway` from Maven Central: for a version that is not published yet. Set it for `expo prebuild` and for Gradle (see `plugins/with-local-traceway.js`) |
 
-Open the QR code in the **Expo Go** app on your phone, or press `i` / `a` to open the iOS simulator / Android emulator.
+## What to look at
 
-The diagnostic panel at the top of the screen shows the parsed API URL, the masked token, and the auto-collected device attributes — so you can confirm the env var was picked up before tapping anything. Expect two device attributes, `device.locale` and `runtime.engine`; the other keys `collectSyncDeviceInfo()` knows about stay empty under Metro (see the [SDK README](../../README.md#1-device-info--auto-collected)).
+| Where | What it shows in Traceway |
+|---|---|
+| Home → Catalog → a product → Checkout | Navigation records with route templates (`/catalog/:id`), taps with the `testID` of what was hit, and in the replay: text, pictures, a scrolling list, a form |
+| Checkout: the card number field and "Card on file" | Inside `<TracewayMask>`: `*` in the replay. What is typed in any field is masked too |
+| Checkout: "Security code" | Inside `<TracewayMask mode="blank">`: an empty box |
+| Checkout: Pay → Confirm | A dialog above the screen; an interaction span `checkout` whose child is the failing request; a reported exception with a 30 second replay clip |
+| Diagnostics: Handled exception | `captureException` |
+| Diagnostics: Uncaught error in a timer | The `ErrorUtils` handler. Fatal in a release build: the report and its clip leave before the app ends |
+| Diagnostics: Unhandled promise rejection | Reported on Hermes |
+| Diagnostics: Render error in a boundary | `TracewayErrorBoundary` reports it and shows its fallback |
+| Diagnostics: Request (200), Request (500) | CLIENT spans, with `traceparent` sent to the fixture host |
+| Diagnostics: Message, log line, action and event | `captureMessage`, `console.info`, `log()`, `recordAction`, `track` |
+| Diagnostics: Flush | `flush()` |
 
-## What the buttons do
-
-The provider is mounted with `debug: true`, so the SDK logs what it drops and any failed upload to the Metro console.
-
-| Button | What happens |
-|--------|--------------|
-| Send raw POST to apiUrl (bypasses SDK) | Posts a minimal gzipped report with plain `fetch` and shows the HTTP status. Use it to tell a connectivity or token problem from an SDK problem |
-| Caught exception (auto-flush) | `captureException` in a `catch`, then `flush()` |
-| Uncaught throw (ErrorUtils) | Throws from a timer; the SDK's `ErrorUtils` global handler reports it |
-| Unhandled rejection (ErrorUtils) | Rejects a promise without a `.catch()`. Despite the label, the SDK does **not** report this: it installs only the `ErrorUtils` handler and React Native does not route unhandled rejections through it. Nothing reaches the dashboard |
-| Render-time throw (boundary) | Throws while rendering inside the `TracewayErrorBoundary` at the bottom of the screen, which reports it and shows its fallback |
-| fetch HTTP 500 | Requests `https://httpstat.us/500` and reports the app's own `Fetch error: HTTP 500` with `captureException`. The request itself is recorded as a network action |
-| fetch bad host | Calls `captureException` with the network error, but React Native's `Network request failed` is on the SDK's default `ignoreErrors` list, so the report is dropped (the console shows `Traceway: exception suppressed by filter`). The request still appears as a network action on the next report |
-| captureMessage | Sends a message |
-| recordAction | Records a custom action that rides along with the next report |
-| setDeviceAttributes (+tenant/build/session) & ship | Replaces the device attribute map, sends a message and flushes, so you can check the attributes on the dashboard |
-| flush | Sends whatever is pending now |
+The provider is mounted with `debug: true`, so the SDK says in the Metro console what it started with, what it dropped and what failed.
 
 ## Why a custom `metro.config.js`?
 
-Metro is told about the monorepo root so it can resolve `@tracewayapp/react-native` and `@tracewayapp/core` to the local workspace packages — no `npm publish` needed during development.
+Metro is told about the monorepo root so it can resolve `@tracewayapp/react-native`, `@tracewayapp/core` and `@tracewayapp/opamp` to the local workspace packages — no `npm publish` needed during development.
 
-It also pins `react` and `react-native` to this example's local copies via `resolveRequest`. Without that, when Metro bundles the SDK source from `packages/react-native/dist/`, it would walk up and find the workspace root's older React, ending with two React instances in the bundle.
+It also pins `react` and `react-native` to this example's local copies via `resolveRequest`. Without that, when Metro bundles the SDK from `packages/react-native/dist/`, it would walk up and find the workspace root's older React, ending with two React instances in the bundle.
 
 ## Links
 

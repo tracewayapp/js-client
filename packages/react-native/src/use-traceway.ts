@@ -1,6 +1,5 @@
 import { useContext } from "react";
-import { TracewayContext } from "./provider.js";
-import type { TracewayContextValue } from "./provider.js";
+import { TracewayContext, type TracewayContextValue } from "./provider.js";
 
 export function useTraceway(): TracewayContextValue {
   const context = useContext(TracewayContext);

@@ -1,444 +1,548 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
+  FlatList,
+  Image,
+  Modal,
   Pressable,
   ScrollView,
-  StyleSheet,
-  Text,
-  View,
   StatusBar,
+  StyleSheet,
+  Switch,
+  Text,
+  TextInput,
+  View,
 } from "react-native";
 import Constants from "expo-constants";
-import { gzipSync, strToU8 } from "fflate";
 import {
-  TracewayProvider,
   TracewayErrorBoundary,
-  useTraceway,
+  TracewayMask,
+  TracewayProvider,
+  currentSessionId,
   flush,
-  collectSyncDeviceInfo,
+  getInstanceId,
+  recordNavigation,
+  setAttribute,
+  startInteraction,
+  useTraceway,
 } from "@tracewayapp/react-native";
 
-const RAW_DSN = Constants.expoConfig?.extra?.tracewayDsn as string | undefined;
-const DSN = RAW_DSN ?? "PLACEHOLDER_TOKEN@https://cloud.tracewayapp.com/api/report";
+/**
+ * The demo is a small shop: a home screen, a catalog, a checkout form and a diagnostics screen. Every screen has
+ * something session replay has to get right (text, pictures, a scrolling list, inputs, a switch, a dialog, masked
+ * content) and every button on Diagnostics sends one kind of telemetry. The end-to-end run in CI drives the same
+ * app by its `testID`s.
+ */
 
-function parseDsn(dsn: string): { token: string; apiUrl: string } | null {
-  const at = dsn.lastIndexOf("@");
-  if (at <= 0 || at === dsn.length - 1) return null;
-  const token = dsn.slice(0, at);
-  const apiUrl = dsn.slice(at + 1);
-  if (!/^https?:\/\//.test(apiUrl)) return null;
-  return { token, apiUrl };
-}
+const extra = (Constants.expoConfig?.extra ?? {}) as {
+  tracewayToken?: string;
+  tracewayUrl?: string;
+  e2eRun?: string;
+  recordAllSessions?: boolean;
+  fixtureUrl?: string;
+};
+const TOKEN = extra.tracewayToken || "";
+const FIXTURE_URL = extra.fixtureUrl || "https://httpbin.org";
 
-function maskToken(t: string): string {
-  if (t.length <= 12) return t;
-  return `${t.slice(0, 6)}…${t.slice(-4)} (len=${t.length})`;
-}
+type Screen = "home" | "catalog" | "product" | "checkout" | "diagnostics";
 
-const PARSED = parseDsn(DSN);
-const DSN_FROM_ENV = Boolean(RAW_DSN);
-const DSN_VALID = Boolean(PARSED);
-const IS_PLACEHOLDER = !DSN_FROM_ENV;
-const DEVICE_INFO = collectSyncDeviceInfo();
+const ROUTES: Record<Screen, { path: (id?: number) => string; route: string }> = {
+  home: { path: () => "/home", route: "/home" },
+  catalog: { path: () => "/catalog", route: "/catalog" },
+  product: { path: (id) => `/catalog/${id}`, route: "/catalog/:id" },
+  checkout: { path: () => "/checkout", route: "/checkout" },
+  diagnostics: { path: () => "/diagnostics", route: "/diagnostics" },
+};
 
-type LogEntry = { time: string; message: string; kind: "info" | "ok" | "err" };
+const PRODUCTS = Array.from({ length: 40 }, (_, index) => ({
+  id: index + 1,
+  name: `Product ${index + 1}`,
+  price: 5 + ((index * 7) % 40),
+}));
 
-function BrokenRender({ shouldThrow }: { shouldThrow: boolean }) {
-  if (shouldThrow) throw new Error("Component render error: BrokenRender threw");
-  return <Text style={styles.muted}>BrokenRender mounted normally.</Text>;
-}
+const SAMPLE_IMAGE = require("./assets/sample.png");
 
-function Demo() {
-  const { captureException, captureMessage, recordAction, setDeviceAttributes } =
-    useTraceway();
-  const [logs, setLogs] = useState<LogEntry[]>([]);
-  const [renderError, setRenderError] = useState(false);
-  const [renderKey, setRenderKey] = useState(0);
-
-  const log = useCallback(
-    (message: string, kind: LogEntry["kind"] = "info") => {
-      const time = new Date().toLocaleTimeString();
-      setLogs((prev) => [{ time, message, kind }, ...prev].slice(0, 80));
-    },
-    [],
+function Button({
+  label,
+  testID,
+  onPress,
+  tone = "primary",
+}: {
+  label: string;
+  testID: string;
+  onPress: () => void;
+  tone?: "primary" | "plain" | "danger";
+}) {
+  return (
+    <Pressable
+      testID={testID}
+      accessibilityRole="button"
+      onPress={onPress}
+      style={({ pressed }) => [
+        styles.button,
+        tone === "plain" && styles.buttonPlain,
+        tone === "danger" && styles.buttonDanger,
+        pressed && styles.buttonPressed,
+      ]}
+    >
+      <Text style={[styles.buttonLabel, tone === "plain" && styles.buttonLabelPlain]}>
+        {label}
+      </Text>
+    </Pressable>
   );
+}
 
-  useEffect(() => {
-    log("Traceway initialized via TracewayProvider", "ok");
-    if (!DSN_FROM_ENV) {
-      log(
-        "TRACEWAY_DSN env var was NOT set — using placeholder. Reports won't reach a real backend.",
-        "err",
-      );
-    } else if (!DSN_VALID) {
-      log(
-        "DSN env var is set but couldn't be parsed (expected token@http(s)://host/path).",
-        "err",
-      );
-    } else if (PARSED) {
-      log(`apiUrl resolved to ${PARSED.apiUrl}`, "info");
-      log(`token: ${maskToken(PARSED.token)}`, "info");
-    }
-  }, [log]);
+function Header({ title, onBack }: { title: string; onBack?: () => void }) {
+  return (
+    <View style={styles.header}>
+      {onBack ? (
+        <Pressable testID="back" onPress={onBack} style={styles.back}>
+          <Text style={styles.backLabel}>‹ Back</Text>
+        </Pressable>
+      ) : null}
+      <Text testID="screen-title" style={styles.title}>
+        {title}
+      </Text>
+    </View>
+  );
+}
 
-  const handleTestRawPost = async () => {
-    if (!PARSED) {
-      log("Cannot run raw POST — DSN didn't parse", "err");
-      return;
-    }
-    log(`Raw POST → ${PARSED.apiUrl}`, "info");
-    const minimalReport = {
-      collectionFrames: [
-        {
-          stackTraces: [
-            {
-              traceId: null,
-              stackTrace: `Raw POST diagnostic at ${new Date().toISOString()}`,
-              recordedAt: new Date().toISOString(),
-              isMessage: true,
-            },
-          ],
-          metrics: [],
-          traces: [],
-        },
-      ],
-      appVersion: "1.0.0",
-      serverName: "",
-    };
-    const t0 = Date.now();
-    try {
-      const compressed = gzipSync(strToU8(JSON.stringify(minimalReport)));
-      const resp = await fetch(PARSED.apiUrl, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Content-Encoding": "gzip",
-          Authorization: `Bearer ${PARSED.token}`,
-        },
-        // RN's fetch polyfill accepts Uint8Array at runtime; the TS lib types
-        // are stricter, so we route around them.
-        body: compressed as unknown as BodyInit,
-      });
-      const dur = Date.now() - t0;
-      const text = await resp.text().catch(() => "<no body>");
-      const snippet = text.length > 120 ? `${text.slice(0, 120)}…` : text;
-      log(
-        `Raw POST → HTTP ${resp.status} in ${dur}ms${snippet ? ` · body: ${snippet}` : ""}`,
-        resp.status === 200 ? "ok" : "err",
-      );
-    } catch (err) {
-      const dur = Date.now() - t0;
-      log(`Raw POST failed in ${dur}ms: ${(err as Error).message}`, "err");
-    }
-  };
+function Home({ go }: { go: (screen: Screen) => void }) {
+  return (
+    <ScrollView contentContainerStyle={styles.content}>
+      <Header title="Traceway Shop" />
+      <Image testID="hero" source={SAMPLE_IMAGE} style={styles.hero} />
+      <Text style={styles.lead}>
+        A demo of @tracewayapp/react-native: telemetry from JavaScript, session replay from the
+        native recorder.
+      </Text>
+      <View style={styles.card}>
+        <Text style={styles.label}>Session</Text>
+        <Text testID="session-id" style={styles.mono}>
+          {currentSessionId() ?? "none"}
+        </Text>
+        <Text style={styles.label}>Instance</Text>
+        <Text style={styles.mono}>{getInstanceId() ?? "none"}</Text>
+        {TOKEN ? null : (
+          <Text style={styles.warning}>
+            TRACEWAY_TOKEN was not set when the app was built: nothing is sent.
+          </Text>
+        )}
+      </View>
+      <Button label="Browse the catalog" testID="open-catalog" onPress={() => go("catalog")} />
+      <Button label="Checkout" testID="open-checkout" onPress={() => go("checkout")} />
+      <Button
+        label="Diagnostics"
+        testID="open-diagnostics"
+        tone="plain"
+        onPress={() => go("diagnostics")}
+      />
+    </ScrollView>
+  );
+}
 
-  const handleEventError = async () => {
-    try {
-      throw new Error("Event handler error: onPress threw");
-    } catch (err) {
-      captureException(err as Error);
-      log("Captured event handler error — flushing now", "info");
-      try {
-        await flush();
-        log("flush() resolved (request issued)", "ok");
-      } catch (e) {
-        log(`flush() rejected: ${(e as Error).message}`, "err");
-      }
-    }
-  };
+function Catalog({
+  back,
+  open,
+}: {
+  back: () => void;
+  open: (id: number) => void;
+}) {
+  return (
+    <View style={styles.fill}>
+      <View style={styles.padded}>
+        <Header title="Catalog" onBack={back} />
+      </View>
+      <FlatList
+        testID="catalog-list"
+        data={PRODUCTS}
+        keyExtractor={(item) => String(item.id)}
+        renderItem={({ item }) => (
+          <Pressable
+            testID={`product-${item.id}`}
+            onPress={() => open(item.id)}
+            style={styles.row}
+          >
+            <Image source={SAMPLE_IMAGE} style={styles.thumbnail} />
+            <View style={styles.fill}>
+              <Text style={styles.rowTitle}>{item.name}</Text>
+              <Text style={styles.muted}>In stock</Text>
+            </View>
+            <Text style={styles.price}>${item.price}</Text>
+          </Pressable>
+        )}
+      />
+    </View>
+  );
+}
 
-  const handleUncaughtThrow = () => {
-    log("Throwing uncaught — ErrorUtils handler should catch it", "info");
-    setTimeout(() => {
-      throw new Error("Uncaught timer throw — captured by ErrorUtils");
-    }, 0);
-  };
+function Product({ id, back, buy }: { id: number; back: () => void; buy: () => void }) {
+  const product = PRODUCTS[id - 1] ?? PRODUCTS[0]!;
+  return (
+    <ScrollView contentContainerStyle={styles.content}>
+      <Header title={product.name} onBack={back} />
+      <Image source={SAMPLE_IMAGE} style={styles.hero} />
+      <Text style={styles.price}>${product.price}</Text>
+      <Text style={styles.lead}>
+        A sturdy example product. It exists so the replay has a detail screen with a route
+        template, /catalog/:id.
+      </Text>
+      <Button label="Buy now" testID="buy-now" onPress={buy} />
+    </ScrollView>
+  );
+}
 
-  const handleUnhandledRejection = () => {
-    log("Rejecting a promise without .catch — ErrorUtils catches it", "info");
-    Promise.reject(new Error("Unhandled rejection: Promise.reject without .catch"));
-  };
+function Checkout({ back }: { back: () => void }) {
+  const { captureException, track } = useTraceway();
+  const [name, setName] = useState("");
+  const [card, setCard] = useState("");
+  const [gift, setGift] = useState(false);
+  const [status, setStatus] = useState("Not paid yet");
+  const [confirming, setConfirming] = useState(false);
 
-  const handleRenderError = () => {
-    log("Triggering render error inside <TracewayErrorBoundary>", "info");
-    setRenderError(true);
-  };
-
-  const handleFetch500 = async () => {
-    log("Fetching httpstat.us/500…", "info");
-    try {
-      const resp = await fetch("https://httpstat.us/500");
-      if (!resp.ok) throw new Error(`Fetch error: HTTP ${resp.status}`);
-    } catch (err) {
-      captureException(err as Error);
-      log("Captured fetch HTTP 500 error", "ok");
-    }
-  };
-
-  const handleFetchBadHost = async () => {
-    log("Fetching invalid host…", "info");
-    try {
-      await fetch("https://this-domain-does-not-exist-12345.example/");
-    } catch (err) {
-      captureException(err as Error);
-      log("Captured fetch network error", "ok");
-    }
-  };
-
-  const handleCaptureMessage = () => {
-    captureMessage(`User reached checkout at ${new Date().toISOString()}`);
-    log("Captured a manual message (will ship on next flush/debounce)", "ok");
-  };
-
-  const handleRecordAction = () => {
-    recordAction("cart", "add_item", { sku: "SKU-123", qty: 2 });
-    log("Recorded a custom action (will ride along the next exception)", "ok");
-  };
-
-  const handleAddCustomAttributes = async () => {
-    const merged = {
-      ...collectSyncDeviceInfo(),
-      tenant: "acme-corp",
-      build_channel: "demo",
-      session_id: `sess-${Math.floor(Math.random() * 100_000)}`,
-    };
-    setDeviceAttributes(merged);
-    log(
-      `Device attributes updated (${Object.keys(merged).length} keys including tenant/build_channel/session_id)`,
-      "ok",
-    );
-    captureMessage("Attribute test — sent right after setDeviceAttributes");
-    try {
-      await flush();
-      log("flush() resolved — check the dashboard for the attached attributes", "ok");
-    } catch (e) {
-      log(`flush() rejected: ${(e as Error).message}`, "err");
-    }
-  };
-
-  const handleFlush = async () => {
-    log("Flushing pending events…", "info");
-    try {
-      await flush();
-      log("Flush completed", "ok");
-    } catch (err) {
-      log(`Flush failed: ${err}`, "err");
-    }
-  };
-
-  const resetRender = () => {
-    setRenderError(false);
-    setRenderKey((k) => k + 1);
+  const pay = () => {
+    const checkout = startInteraction("checkout", { gift });
+    checkout.run(() => {
+      fetch(`${FIXTURE_URL}/status/500`)
+        .then((response) => {
+          if (!response.ok) throw new Error(`Payment failed: HTTP ${response.status}`);
+          setStatus("Paid");
+          checkout.end();
+        })
+        .catch((error) => {
+          checkout.captureException(error, { "checkout.step": "payment" });
+          track("checkout_failed", { step: "payment" });
+          setStatus("Payment failed");
+          checkout.end(true);
+        });
+    });
   };
 
   return (
-    <ScrollView style={styles.scroll} contentContainerStyle={styles.container}>
-      <Text style={styles.title}>Traceway RN Demo</Text>
-      <Text style={styles.subtitle}>
-        Tap any button to exercise a capture path. Then check your Traceway
-        dashboard.
+    <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
+      <Header title="Checkout" onBack={back} />
+      <Text style={styles.label}>Name on the order</Text>
+      <TextInput
+        testID="name-input"
+        value={name}
+        onChangeText={setName}
+        placeholder="Ada Lovelace"
+        style={styles.input}
+      />
+      <Text style={styles.label}>Card number</Text>
+      <TracewayMask>
+        <TextInput
+          testID="card-input"
+          value={card}
+          onChangeText={setCard}
+          placeholder="4242 4242 4242 4242"
+          keyboardType="number-pad"
+          style={styles.input}
+        />
+        <Text style={styles.muted}>Card on file: 4242 4242 4242 4242</Text>
+      </TracewayMask>
+      <TracewayMask mode="blank" style={styles.blank}>
+        <Text>Security code 987</Text>
+      </TracewayMask>
+      <View style={styles.switchRow}>
+        <Text style={styles.rowTitle}>Send as a gift</Text>
+        <Switch testID="gift-switch" value={gift} onValueChange={setGift} />
+      </View>
+      <Text testID="payment-status" style={styles.status}>
+        {status}
       </Text>
-
-      <View
-        style={[
-          styles.diagBox,
-          IS_PLACEHOLDER || !DSN_VALID
-            ? styles.diagBoxBad
-            : styles.diagBoxGood,
-        ]}
-      >
-        <Text style={styles.diagLabel}>DSN source</Text>
-        <Text style={styles.diagValue}>
-          {DSN_FROM_ENV
-            ? "process.env.TRACEWAY_DSN (read by app.config.ts)"
-            : "PLACEHOLDER (env var not set when expo started)"}
-        </Text>
-
-        <Text style={styles.diagLabel}>API URL</Text>
-        <Text style={styles.diagValue} selectable>
-          {PARSED?.apiUrl ?? "(unparseable)"}
-        </Text>
-
-        <Text style={styles.diagLabel}>Token</Text>
-        <Text style={styles.diagValue} selectable>
-          {PARSED ? maskToken(PARSED.token) : "(unparseable)"}
-        </Text>
-
-        <Text style={styles.diagLabel}>Auto-collected device attributes</Text>
-        {Object.entries(DEVICE_INFO).length === 0 ? (
-          <Text style={styles.diagValue}>(none)</Text>
-        ) : (
-          Object.entries(DEVICE_INFO).map(([k, v]) => (
-            <Text key={k} style={styles.diagValue} selectable>
-              {k}={v}
-            </Text>
-          ))
-        )}
-      </View>
-
-      <View style={styles.section}>
-        <Text style={styles.sectionTitle}>Diagnose connectivity</Text>
-        <Button
-          label="Send raw POST to apiUrl (bypasses SDK)"
-          onPress={handleTestRawPost}
-        />
-      </View>
-
-      <View style={styles.section}>
-        <Text style={styles.sectionTitle}>Errors</Text>
-        <Button label="Caught exception (auto-flush)" onPress={handleEventError} />
-        <Button label="Uncaught throw (ErrorUtils)" onPress={handleUncaughtThrow} />
-        <Button
-          label="Unhandled rejection (ErrorUtils)"
-          onPress={handleUnhandledRejection}
-        />
-        <Button label="Render-time throw (boundary)" onPress={handleRenderError} />
-      </View>
-
-      <View style={styles.section}>
-        <Text style={styles.sectionTitle}>Network</Text>
-        <Button label="fetch HTTP 500" onPress={handleFetch500} />
-        <Button label="fetch bad host" onPress={handleFetchBadHost} />
-      </View>
-
-      <View style={styles.section}>
-        <Text style={styles.sectionTitle}>Manual</Text>
-        <Button label="captureMessage" onPress={handleCaptureMessage} />
-        <Button label="recordAction" onPress={handleRecordAction} />
-        <Button
-          label="setDeviceAttributes (+tenant/build/session) & ship"
-          onPress={handleAddCustomAttributes}
-        />
-        <Button label="flush" onPress={handleFlush} kind="muted" />
-      </View>
-
-      <View style={styles.section}>
-        <Text style={styles.sectionTitle}>Error Boundary</Text>
-        <TracewayErrorBoundary
-          key={`render-${renderKey}`}
-          fallback={
-            <View style={styles.fallback}>
-              <Text style={styles.fallbackTitle}>Boundary caught a render error.</Text>
-              <Button label="Reset boundary" onPress={resetRender} kind="muted" />
-            </View>
+      <Button label="Pay" testID="pay" onPress={() => setConfirming(true)} />
+      <Button
+        label="Report a handled error"
+        testID="handled-error"
+        tone="plain"
+        onPress={() => {
+          try {
+            JSON.parse("{not json");
+          } catch (error) {
+            captureException(error, { "checkout.step": "parse" });
+            setStatus("Handled error reported");
           }
-        >
-          <BrokenRender shouldThrow={renderError} />
-        </TracewayErrorBoundary>
-      </View>
+        }}
+      />
+      <Modal visible={confirming} transparent animationType="fade" onRequestClose={() => setConfirming(false)}>
+        <View style={styles.backdrop}>
+          <View style={styles.dialog}>
+            <Text style={styles.rowTitle}>Confirm payment</Text>
+            <Text style={styles.muted}>Your card will be charged now.</Text>
+            <Button
+              label="Confirm"
+              testID="confirm-pay"
+              onPress={() => {
+                setConfirming(false);
+                pay();
+              }}
+            />
+            <Button label="Cancel" testID="cancel-pay" tone="plain" onPress={() => setConfirming(false)} />
+          </View>
+        </View>
+      </Modal>
+    </ScrollView>
+  );
+}
 
-      <View style={styles.section}>
-        <Text style={styles.sectionTitle}>Activity Log</Text>
-        {logs.length === 0 ? (
-          <Text style={styles.muted}>No activity yet.</Text>
-        ) : (
-          logs.map((entry, i) => (
-            <Text key={i} style={[styles.logLine, kindStyle(entry.kind)]}>
-              <Text style={styles.logTime}>{entry.time}</Text>  {entry.message}
-            </Text>
-          ))
-        )}
+function BrokenRender({ broken }: { broken: boolean }) {
+  if (broken) throw new Error("Render error: BrokenRender threw");
+  return <Text style={styles.muted}>This part of the screen renders normally.</Text>;
+}
+
+function Diagnostics({ back }: { back: () => void }) {
+  const { captureException, captureMessage, log, recordAction, track } = useTraceway();
+  const [lines, setLines] = useState<string[]>([]);
+  const [broken, setBroken] = useState(false);
+  const say = useCallback(
+    (line: string) => setLines((previous) => [line, ...previous].slice(0, 30)),
+    [],
+  );
+
+  return (
+    <ScrollView contentContainerStyle={styles.content}>
+      <Header title="Diagnostics" onBack={back} />
+      <Button
+        label="Handled exception"
+        testID="diag-exception"
+        onPress={() => {
+          captureException(new Error("Diagnostics: handled exception"));
+          say("captureException sent");
+        }}
+      />
+      <Button
+        label="Uncaught error in a timer"
+        testID="diag-uncaught"
+        tone="danger"
+        onPress={() => {
+          say("throwing from a timer in 100 ms");
+          setTimeout(() => {
+            throw new Error("Diagnostics: uncaught error in a timer");
+          }, 100);
+        }}
+      />
+      <Button
+        label="Unhandled promise rejection"
+        testID="diag-rejection"
+        tone="danger"
+        onPress={() => {
+          void Promise.reject(new Error("Diagnostics: unhandled rejection"));
+          say("promise rejected with no handler");
+        }}
+      />
+      <Button
+        label="Render error in a boundary"
+        testID="diag-render"
+        tone="danger"
+        onPress={() => setBroken(true)}
+      />
+      <Button
+        label="Request (200)"
+        testID="diag-fetch-ok"
+        tone="plain"
+        onPress={() =>
+          fetch(`${FIXTURE_URL}/status/200`).then(
+            (response) => say(`GET /status/200 answered ${response.status}`),
+            (error) => say(`request failed: ${String(error)}`),
+          )
+        }
+      />
+      <Button
+        label="Request (500)"
+        testID="diag-fetch-500"
+        tone="plain"
+        onPress={() =>
+          fetch(`${FIXTURE_URL}/status/500`).then(
+            (response) => say(`GET /status/500 answered ${response.status}`),
+            (error) => say(`request failed: ${String(error)}`),
+          )
+        }
+      />
+      <Button
+        label="Message, log line, action and event"
+        testID="diag-breadcrumbs"
+        tone="plain"
+        onPress={() => {
+          console.info("Diagnostics: a console line");
+          log("Diagnostics: a log() line", "warn", { source: "demo" });
+          recordAction("diagnostics", "breadcrumbs_pressed", { at: Date.now() });
+          track("diagnostics_event", { screen: "diagnostics" });
+          captureMessage("Diagnostics: a message");
+          say("message, log line, action and event recorded");
+        }}
+      />
+      <Button
+        label="Flush"
+        testID="diag-flush"
+        tone="plain"
+        onPress={() => void flush(5000).then(() => say("flushed"))}
+      />
+      <TracewayErrorBoundary
+        fallback={
+          <Text testID="boundary-fallback" style={styles.warning}>
+            The boundary caught a render error and reported it.
+          </Text>
+        }
+      >
+        <BrokenRender broken={broken} />
+      </TracewayErrorBoundary>
+      <View style={styles.card}>
+        {lines.length === 0 ? <Text style={styles.muted}>Nothing pressed yet.</Text> : null}
+        {lines.map((line, index) => (
+          <Text key={`${index}-${line}`} style={styles.mono}>
+            {line}
+          </Text>
+        ))}
       </View>
     </ScrollView>
   );
 }
 
-function Button({
-  label,
-  onPress,
-  kind = "primary",
-}: {
-  label: string;
-  onPress: () => void;
-  kind?: "primary" | "muted";
-}) {
-  return (
-    <Pressable
-      onPress={onPress}
-      style={({ pressed }) => [
-        styles.button,
-        kind === "muted" ? styles.buttonMuted : styles.buttonPrimary,
-        pressed && styles.buttonPressed,
-      ]}
-    >
-      <Text style={styles.buttonLabel}>{label}</Text>
-    </Pressable>
-  );
-}
+function Shop() {
+  const [stack, setStack] = useState<Array<{ screen: Screen; id?: number }>>([
+    { screen: "home" },
+  ]);
+  const current = stack[stack.length - 1]!;
+  const reported = useRef<string | null>(null);
 
-function kindStyle(kind: LogEntry["kind"]) {
-  if (kind === "ok") return styles.logOk;
-  if (kind === "err") return styles.logErr;
-  return styles.logInfo;
+  // The app's navigation is a stack of its own; this is all the SDK needs from any navigation library.
+  const report = useCallback(
+    (entry: { screen: Screen; id?: number }, action: string) => {
+      const { path, route } = ROUTES[entry.screen];
+      const next = path(entry.id);
+      if (reported.current === next) return;
+      recordNavigation(next, action, reported.current ?? undefined, route);
+      reported.current = next;
+    },
+    [],
+  );
+
+  useEffect(() => {
+    report({ screen: "home" }, "push");
+    if (extra.e2eRun) setAttribute("e2e.run", extra.e2eRun);
+  }, [report]);
+
+  const push = (screen: Screen, id?: number) => {
+    const entry = { screen, id };
+    setStack((previous) => [...previous, entry]);
+    report(entry, "push");
+  };
+  const pop = () => {
+    setStack((previous) => {
+      const next = previous.length > 1 ? previous.slice(0, -1) : previous;
+      report(next[next.length - 1]!, "pop");
+      return next;
+    });
+  };
+
+  switch (current.screen) {
+    case "catalog":
+      return <Catalog back={pop} open={(id) => push("product", id)} />;
+    case "product":
+      return <Product id={current.id ?? 1} back={pop} buy={() => push("checkout")} />;
+    case "checkout":
+      return <Checkout back={pop} />;
+    case "diagnostics":
+      return <Diagnostics back={pop} />;
+    default:
+      return <Home go={push} />;
+  }
 }
 
 export default function App() {
   return (
     <TracewayProvider
-      connectionString={DSN}
-      options={{ debug: true, version: "1.0.0" }}
+      token={TOKEN || "PLACEHOLDER_TOKEN"}
+      baseUrl={extra.tracewayUrl || undefined}
+      options={{
+        debug: true,
+        environment: extra.e2eRun ? "e2e" : "demo",
+        recordAllSessions: extra.recordAllSessions === true,
+        captureHttpServerErrors: false,
+        propagateTraceHeaderCorsUrls: [FIXTURE_URL],
+      }}
     >
-      <StatusBar barStyle="light-content" backgroundColor="#0b0b0f" />
-      <Demo />
+      <StatusBar barStyle="dark-content" />
+      <View style={styles.app}>
+        <Shop />
+      </View>
     </TracewayProvider>
   );
 }
 
 const styles = StyleSheet.create({
-  scroll: { flex: 1, backgroundColor: "#0b0b0f" },
-  container: { padding: 20, paddingTop: 60, paddingBottom: 60 },
-  title: { color: "#f5f5f7", fontSize: 28, fontWeight: "700" },
-  subtitle: { color: "#8a8a92", marginTop: 6, marginBottom: 18, lineHeight: 20 },
-  diagBox: {
-    borderRadius: 10,
-    padding: 12,
-    marginBottom: 24,
+  app: { flex: 1, backgroundColor: "#f6f7f9", paddingTop: 48 },
+  fill: { flex: 1 },
+  padded: { paddingHorizontal: 16 },
+  content: { padding: 16, gap: 12 },
+  header: { flexDirection: "row", alignItems: "center", gap: 12, marginBottom: 4 },
+  back: { paddingVertical: 6, paddingRight: 8 },
+  backLabel: { color: "#2563eb", fontSize: 16 },
+  title: { fontSize: 24, fontWeight: "700", color: "#111827" },
+  lead: { fontSize: 15, lineHeight: 21, color: "#374151" },
+  hero: { width: "100%", height: 140, borderRadius: 12 },
+  card: {
+    backgroundColor: "#ffffff",
+    borderRadius: 12,
     borderWidth: 1,
+    borderColor: "#e5e7eb",
+    padding: 12,
+    gap: 4,
   },
-  diagBoxGood: { backgroundColor: "#11221a", borderColor: "#1f5a3a" },
-  diagBoxBad: { backgroundColor: "#2a1414", borderColor: "#5a1f1f" },
-  diagLabel: {
-    color: "#8a8a92",
-    fontSize: 11,
-    fontWeight: "600",
-    textTransform: "uppercase",
-    letterSpacing: 0.5,
-    marginTop: 6,
-  },
-  diagValue: {
-    color: "#f5f5f7",
-    fontSize: 13,
-    fontFamily: "Courier",
-    marginTop: 2,
-  },
-  section: { marginBottom: 24 },
-  sectionTitle: {
-    color: "#c7c7d1",
-    fontSize: 13,
-    fontWeight: "600",
-    textTransform: "uppercase",
-    letterSpacing: 0.5,
-    marginBottom: 10,
-  },
+  label: { fontSize: 12, fontWeight: "600", color: "#6b7280", textTransform: "uppercase" },
+  mono: { fontFamily: "monospace", fontSize: 12, color: "#111827" },
+  muted: { fontSize: 13, color: "#6b7280" },
+  warning: { fontSize: 13, color: "#b45309" },
   button: {
+    backgroundColor: "#2563eb",
+    borderRadius: 10,
     paddingVertical: 12,
     paddingHorizontal: 16,
-    borderRadius: 10,
-    marginBottom: 8,
+    alignItems: "center",
   },
-  buttonPrimary: { backgroundColor: "#3461ff" },
-  buttonMuted: { backgroundColor: "#1f1f26" },
+  buttonPlain: { backgroundColor: "#ffffff", borderWidth: 1, borderColor: "#d1d5db" },
+  buttonDanger: { backgroundColor: "#dc2626" },
   buttonPressed: { opacity: 0.7 },
-  buttonLabel: { color: "white", fontWeight: "600", fontSize: 15 },
-  fallback: {
-    padding: 14,
-    borderRadius: 10,
-    backgroundColor: "#3a1d1d",
+  buttonLabel: { color: "#ffffff", fontSize: 16, fontWeight: "600" },
+  buttonLabelPlain: { color: "#111827" },
+  row: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 12,
+    paddingVertical: 10,
+    paddingHorizontal: 16,
+    borderBottomWidth: 1,
+    borderBottomColor: "#e5e7eb",
+    backgroundColor: "#ffffff",
   },
-  fallbackTitle: { color: "#ffb4b4", marginBottom: 8 },
-  muted: { color: "#6e6e76" },
-  logLine: { fontSize: 13, fontFamily: "Courier", marginBottom: 2 },
-  logTime: { color: "#5a5a62" },
-  logInfo: { color: "#c7c7d1" },
-  logOk: { color: "#7be584" },
-  logErr: { color: "#ff8b8b" },
+  rowTitle: { fontSize: 16, fontWeight: "600", color: "#111827" },
+  thumbnail: { width: 48, height: 48, borderRadius: 8 },
+  price: { fontSize: 18, fontWeight: "700", color: "#047857" },
+  input: {
+    backgroundColor: "#ffffff",
+    borderWidth: 1,
+    borderColor: "#d1d5db",
+    borderRadius: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    fontSize: 16,
+    color: "#111827",
+  },
+  blank: { padding: 12, borderRadius: 8, backgroundColor: "#fde68a" },
+  switchRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between" },
+  status: { fontSize: 15, fontWeight: "600", color: "#111827" },
+  backdrop: {
+    flex: 1,
+    backgroundColor: "rgba(0,0,0,0.45)",
+    alignItems: "center",
+    justifyContent: "center",
+    padding: 24,
+  },
+  dialog: {
+    alignSelf: "stretch",
+    backgroundColor: "#ffffff",
+    borderRadius: 14,
+    padding: 16,
+    gap: 12,
+  },
 });

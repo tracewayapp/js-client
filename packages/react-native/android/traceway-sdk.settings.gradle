@@ -1,0 +1,46 @@
+// Builds the Traceway Android SDK from a local checkout instead of taking com.tracewayapp:traceway
+// from Maven Central: for a version that is not released yet, or to work on both at once.
+//
+// Apply it from the app's android/settings.gradle (see README.md next to this file) and name the
+// checkout with the Gradle property `tracewayAndroidDir` (android/gradle.properties, or
+// -PtracewayAndroidDir=...) or the environment variable TRACEWAY_ANDROID_DIR. Without either, this
+// file does nothing.
+
+def tracewayAndroidDir = providers.gradleProperty("tracewayAndroidDir")
+    .orElse(providers.environmentVariable("TRACEWAY_ANDROID_DIR"))
+    .getOrNull()
+
+if (tracewayAndroidDir != null && !tracewayAndroidDir.trim().isEmpty()) {
+    def checkout = file(tracewayAndroidDir.trim())
+    if (!new File(checkout, "traceway/build.gradle.kts").isFile()) {
+        throw new GradleException("tracewayAndroidDir / TRACEWAY_ANDROID_DIR is not a traceway-android checkout: $checkout")
+    }
+
+    // The Android Gradle plugin refuses two versions of itself in one build, so the checkout is built
+    // with the app's: `tracewayAgpVersion` (or TRACEWAY_AGP_VERSION), else the version React Native's
+    // Gradle plugin brings, read from its version catalog. The checkout's settings read this property.
+    def agpVersion = providers.gradleProperty("tracewayAgpVersion")
+        .orElse(providers.environmentVariable("TRACEWAY_AGP_VERSION"))
+        .getOrNull()
+    if (agpVersion == null) {
+        def catalogs = [
+            new File(settingsDir, "../node_modules/@react-native/gradle-plugin/gradle/libs.versions.toml"),
+            new File(settingsDir, "../../node_modules/@react-native/gradle-plugin/gradle/libs.versions.toml"),
+            new File(settingsDir, "../../../node_modules/@react-native/gradle-plugin/gradle/libs.versions.toml"),
+        ]
+        def catalog = catalogs.find { it.isFile() }
+        if (catalog != null) {
+            def line = catalog.readLines().find { it ==~ /\s*agp\s*=\s*"[^"]+"\s*/ }
+            if (line != null) agpVersion = (line =~ /"([^"]+)"/)[0][1]
+        }
+    }
+    if (agpVersion != null && !agpVersion.trim().isEmpty()) {
+        System.setProperty("traceway.agpVersion", agpVersion.trim())
+    }
+
+    includeBuild(checkout) {
+        dependencySubstitution {
+            substitute module("com.tracewayapp:traceway") using project(":traceway")
+        }
+    }
+}

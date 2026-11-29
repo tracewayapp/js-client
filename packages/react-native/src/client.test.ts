@@ -1,247 +1,477 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { gunzipSync, strFromU8 } from "fflate";
-import { TracewayReactNativeClient } from "./client.js";
+import {
+  InMemoryLogRecordExporter,
+  type ReadableLogRecord,
+} from "@opentelemetry/sdk-logs";
+import { InMemorySpanExporter } from "@opentelemetry/sdk-trace";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { installFakeNative, settle } from "../test/fake-native";
+import {
+  AppState,
+  emitNative,
+  resetReactNativeStub,
+} from "../test/react-native-stub";
+import {
+  TracewayReactNativeClient,
+  selectorMatches,
+  type TracewayReactNativeOptions,
+} from "./client.js";
 
-function sleep(ms: number) {
-  return new Promise<void>((resolve) => setTimeout(resolve, ms));
+const TOKEN = "test-token";
+const BASE = "https://traceway.example.com";
+
+let logs: InMemoryLogRecordExporter;
+let spans: InMemorySpanExporter;
+let client: TracewayReactNativeClient | null = null;
+let fetchMock: ReturnType<typeof vi.fn>;
+
+function start(
+  options: TracewayReactNativeOptions = {},
+): TracewayReactNativeClient {
+  client = new TracewayReactNativeClient({
+    token: TOKEN,
+    baseUrl: BASE,
+    remoteConfig: false,
+    logExporter: logs,
+    spanExporter: spans,
+    exportDelayMs: 60_000,
+    ...options,
+  });
+  client.start();
+  return client;
 }
 
-function decodeBody(body: BodyInit | null | undefined): unknown {
-  if (!(body instanceof Uint8Array)) {
-    throw new Error("expected Uint8Array body, got " + typeof body);
-  }
-  return JSON.parse(strFromU8(gunzipSync(body)));
+async function exported(): Promise<ReadableLogRecord[]> {
+  await client!.flush();
+  return logs.getFinishedLogRecords();
 }
 
-describe("TracewayReactNativeClient", () => {
-  beforeEach(() => {
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ status: 200 }));
+function named(records: ReadableLogRecord[], eventName: string) {
+  return records.filter((record) => record.eventName === eventName);
+}
+
+beforeEach(() => {
+  resetReactNativeStub();
+  logs = new InMemoryLogRecordExporter();
+  spans = new InMemorySpanExporter();
+  fetchMock = vi.fn(async () => ({ ok: true, status: 200 }));
+  vi.stubGlobal("fetch", fetchMock);
+});
+
+afterEach(async () => {
+  await client?.shutdown();
+  client = null;
+  vi.unstubAllGlobals();
+  delete (globalThis as { ErrorUtils?: unknown }).ErrorUtils;
+  delete (globalThis as { __DEV__?: unknown }).__DEV__;
+});
+
+describe("start", () => {
+  it("starts a session and describes the app and the device in the resource", async () => {
+    installFakeNative();
+    const sdk = start({ environment: "staging" });
+    const records = await exported();
+    const [session] = named(records, "session.start");
+    expect(session).toBeDefined();
+    expect(session!.attributes["session.id"]).toBe(sdk.currentSessionId());
+    expect(typeof session!.attributes["traceway.session.started_at"]).toBe("number");
+    const resource = session!.resource.attributes;
+    expect(resource["service.name"]).toBe("com.example.shop");
+    expect(resource["service.version"]).toBe("3.4.5");
+    expect(resource["traceway.sdk.name"]).toBe("@tracewayapp/react-native");
+    expect(resource["traceway.replay.sdk.version"]).toBe("2.1.0");
+    expect(resource["os.name"]).toBe("android");
+    expect(resource["device.model.identifier"]).toBe("Pixel 9");
+    expect(resource["deployment.environment.name"]).toBe("staging");
+    expect(resource["service.instance.id"]).toBe(sdk.instanceId);
   });
 
-  afterEach(() => {
-    vi.restoreAllMocks();
-  });
+  it("keeps the instance id and continues the session of an earlier run", async () => {
+    const { storage } = installFakeNative();
+    const first = start();
+    const instance = first.instanceId;
+    const session = first.currentSessionId();
+    await first.shutdown();
+    // An exporter that was shut down takes nothing more.
+    logs = new InMemoryLogRecordExporter();
+    spans = new InMemorySpanExporter();
 
-  function createClient(debounceMs = 50) {
-    return new TracewayReactNativeClient(
-      "test-token@https://example.com/api/report",
-      { debounceMs },
-    );
-  }
-
-  it("debounces and posts an exception to the configured endpoint", async () => {
-    const client = createClient(20);
-    client.addException({
-      traceId: null,
-      stackTrace: "Error: boom\n",
-      recordedAt: new Date().toISOString(),
-      isMessage: false,
-    });
-
-    await sleep(80);
-
-    expect(fetch).toHaveBeenCalledTimes(1);
-    const [url, init] = (fetch as ReturnType<typeof vi.fn>).mock.calls[0];
-    expect(url).toBe("https://example.com/api/report");
-    expect((init as RequestInit).method).toBe("POST");
-    const headers = (init as RequestInit).headers as Record<string, string>;
-    expect(headers["Content-Type"]).toBe("application/json");
-    expect(headers["Authorization"]).toBe("Bearer test-token");
-    expect(headers["Content-Encoding"]).toBe("gzip");
-  });
-
-  it("sends the body as gzipped JSON", async () => {
-    const client = createClient(20);
-    client.addException({
-      traceId: null,
-      stackTrace: "Error: boom\n",
-      recordedAt: new Date().toISOString(),
-      isMessage: false,
-    });
-
-    await sleep(80);
-
-    const [, init] = (fetch as ReturnType<typeof vi.fn>).mock.calls[0];
-    const body = (init as RequestInit).body;
-    expect(body).toBeInstanceOf(Uint8Array);
-    const parsed = decodeBody(body) as {
-      collectionFrames: Array<{
-        stackTraces: Array<{ stackTrace: string }>;
-      }>;
-    };
-    expect(parsed.collectionFrames[0].stackTraces).toHaveLength(1);
-    expect(parsed.collectionFrames[0].stackTraces[0].stackTrace).toBe(
-      "Error: boom\n",
-    );
-  });
-
-  it("attaches buffered logs and actions to the report when present", async () => {
-    const client = createClient(20);
-    client.recordLog("info", "user tapped pay");
-    client.recordAction("cart", "add_item", { sku: "SKU-1" });
-
-    client.addException({
-      traceId: null,
-      stackTrace: "Error: boom\n",
-      recordedAt: new Date().toISOString(),
-      isMessage: false,
-    });
-
-    await sleep(80);
-
-    const [, init] = (fetch as ReturnType<typeof vi.fn>).mock.calls[0];
-    const parsed = decodeBody((init as RequestInit).body) as {
-      collectionFrames: Array<{
-        sessionRecordings: Array<{
-          logs: Array<{ message: string }>;
-          actions: Array<{ name?: string }>;
-        }>;
-      }>;
-    };
-    const recording = parsed.collectionFrames[0].sessionRecordings[0];
-    expect(recording.logs).toHaveLength(1);
-    expect(recording.logs[0].message).toBe("user tapped pay");
-    expect(recording.actions).toHaveLength(1);
-    expect(recording.actions[0].name).toBe("add_item");
-  });
-
-  it("respects ignoreErrors patterns", async () => {
-    const client = new TracewayReactNativeClient(
-      "test-token@https://example.com/api/report",
-      { debounceMs: 20, ignoreErrors: ["IgnoreMe"] },
-    );
-
-    client.addException({
-      traceId: null,
-      stackTrace: "Error: IgnoreMe please\n",
-      recordedAt: new Date().toISOString(),
-      isMessage: false,
-    });
-
-    await sleep(80);
-    expect(fetch).not.toHaveBeenCalled();
-  });
-
-  it("re-queues exceptions on transport failure and retries", async () => {
-    let calls = 0;
-    vi.stubGlobal(
-      "fetch",
-      vi.fn().mockImplementation(async () => {
-        calls++;
-        return { status: calls === 1 ? 500 : 200 };
+    installFakeNative({
+      storageGet: vi.fn((key: string) => storage.get(key) ?? null),
+      storageSet: vi.fn((key: string, value: string | null) => {
+        if (value === null) storage.delete(key);
+        else storage.set(key, value);
       }),
+    });
+    const second = start();
+    expect(second.instanceId).toBe(instance);
+    expect(second.currentSessionId()).toBe(session);
+    const records = await exported();
+    // A session that goes on is updated, not started again.
+    expect(named(records, "session.start")).toHaveLength(0);
+    expect(named(records, "traceway.session.update").length).toBeGreaterThan(0);
+  });
+
+  it("without a token it throws for init() to report, and installs nothing", () => {
+    expect(() => new TracewayReactNativeClient({} as never)).toThrow(/token/);
+  });
+
+  it("reads a 1.x connection string as token and server", () => {
+    installFakeNative();
+    const sdk = new TracewayReactNativeClient(
+      `${TOKEN}@${BASE}/api/report`,
+      { remoteConfig: false },
     );
+    expect(sdk.endpoints.logs).toBe(`${BASE}/api/otel/v1/logs`);
+    expect(sdk.endpoints.recordings).toBe(`${BASE}/api/recordings`);
+  });
+});
 
-    const client = new TracewayReactNativeClient(
-      "test-token@https://example.com/api/report",
-      { debounceMs: 20, retryDelayMs: 30 },
+describe("session replay through the native recorder", () => {
+  it("starts the recorder with the recordings endpoint and gives it the session and the settings", async () => {
+    const { native } = installFakeNative();
+    const sdk = start({ fps: 4 });
+    await settle();
+    expect(native.replayStart).toHaveBeenCalledWith({
+      token: TOKEN,
+      url: `${BASE}/api/recordings`,
+      debug: false,
+      fps: 4,
+      maxBufferFrames: undefined,
+    });
+    expect(native.replaySetSession).toHaveBeenLastCalledWith(sdk.currentSessionId());
+    expect(native.replayApply).toHaveBeenLastCalledWith({
+      mode: "buffer",
+      maxAgeMs: 600_000,
+      sessionSampled: true,
+      maskAllInputs: true,
+      images: "wifi",
+    });
+  });
+
+  it("recordAllSessions streams the replay", async () => {
+    const { native } = installFakeNative();
+    start({ recordAllSessions: true });
+    await settle();
+    expect(native.replayApply).toHaveBeenLastCalledWith(
+      expect.objectContaining({ mode: "stream" }),
     );
-
-    client.addException({
-      traceId: null,
-      stackTrace: "Error: transient\n",
-      recordedAt: new Date().toISOString(),
-      isMessage: false,
-    });
-
-    await sleep(150);
-    expect(calls).toBe(2);
   });
 
-  it("merges device attributes into every captured exception", async () => {
-    const client = createClient(20);
-    client.setDeviceAttributes({
-      "os.name": "ios",
-      "os.version": "17.4",
-      "screen.resolution": "394x852",
+  it("an exception asks the recorder for a 30 second clip under its exception id", async () => {
+    const { native } = installFakeNative();
+    const sdk = start();
+    await settle();
+    sdk.captureException(new TypeError("cart is undefined"));
+    const [exception] = named(await exported(), "exception");
+    expect(exception!.attributes["exception.type"]).toBe("TypeError");
+    const id = exception!.attributes["traceway.exception.id"];
+    expect(id).toMatch(/^[0-9a-f-]{36}$/);
+    expect(native.replayFlush).toHaveBeenCalledWith(30_000, id, false);
+    expect(exception!.attributes["traceway.replay.status"]).toBe("requested");
+  });
+
+  it("an exception before the recorder has started says its clip is unavailable", async () => {
+    let started: (ok: boolean) => void = () => {};
+    const { native } = installFakeNative({
+      replayStart: vi.fn(() => new Promise<boolean>((resolve) => (started = resolve))),
     });
+    const sdk = start();
+    sdk.captureException(new Error("too early"));
+    const [exception] = named(await exported(), "exception");
+    expect(native.replayFlush).not.toHaveBeenCalled();
+    expect(exception!.attributes["traceway.replay.status"]).toBe("buffer_unavailable");
+    started(true);
+  });
 
-    client.addException({
-      traceId: null,
-      stackTrace: "Error: with-device\n",
-      recordedAt: new Date().toISOString(),
-      isMessage: false,
+  it("sessionRecording: false never starts the recorder", async () => {
+    const { native } = installFakeNative();
+    const sdk = start({ sessionRecording: false });
+    await settle();
+    sdk.captureException(new Error("no clip"));
+    const [exception] = named(await exported(), "exception");
+    expect(native.replayStart).not.toHaveBeenCalled();
+    expect(native.replayFlush).not.toHaveBeenCalled();
+    expect(exception!.attributes["traceway.replay.status"]).toBe("disabled");
+  });
+
+  it("without the native module telemetry is sent and replay is off", async () => {
+    const sdk = start();
+    await settle();
+    sdk.captureException(new Error("in Expo Go"));
+    const records = await exported();
+    expect(named(records, "session.start")).toHaveLength(1);
+    const [exception] = named(records, "exception");
+    expect(exception!.attributes["traceway.replay.status"]).toBe("disabled");
+    expect(exception!.resource.attributes["service.name"]).toBe("react-native");
+  });
+
+  it("a recorder that fails to start or throws never reaches the app", async () => {
+    installFakeNative({
+      replayStart: vi.fn(async () => {
+        throw new Error("no recorder");
+      }),
+      replayApply: vi.fn(() => {
+        throw new Error("bridge is gone");
+      }),
     });
+    const sdk = start();
+    await settle();
+    expect(() => sdk.captureException(new Error("still reported"))).not.toThrow();
+    expect(named(await exported(), "exception")).toHaveLength(1);
+  });
 
-    await sleep(80);
+  it("tells the recorder the screen and puts it on the issue", async () => {
+    const { native } = installFakeNative();
+    const sdk = start({ recordAllSessions: true });
+    await settle();
+    sdk.recordNavigation("/orders/42", "push", undefined, "/orders/:id");
+    expect(native.replaySetScreen).toHaveBeenLastCalledWith("/orders/:id");
+    sdk.captureMessage("order opened");
+    const records = await exported();
+    const [navigation] = named(records, "browser.navigation");
+    expect(navigation!.attributes["navigation.to"]).toBe("/orders/42");
+    expect(navigation!.attributes["app.screen.route"]).toBe("/orders/:id");
+    const [message] = named(records, "traceway.message");
+    expect(message!.attributes["app.screen.name"]).toBe("/orders/:id");
+    expect(message!.attributes.viewport).toBe("360x780");
+  });
 
-    const [, init] = (fetch as ReturnType<typeof vi.fn>).mock.calls[0];
-    const parsed = decodeBody((init as RequestInit).body) as {
-      collectionFrames: Array<{
-        stackTraces: Array<{ attributes?: Record<string, string> }>;
-      }>;
+  it("the session's events carry the recorder's counters", async () => {
+    installFakeNative();
+    const sdk = start();
+    await settle();
+    await settle();
+    sdk.setAttribute("user.id", "42");
+    const update = named(await exported(), "traceway.session.update").at(-1)!;
+    expect(update.attributes["user.id"]).toBe("42");
+    expect(update.attributes["traceway.collection.events"]).toBeGreaterThanOrEqual(12);
+    expect(update.attributes["traceway.replay.failed_segments"]).toBe(0);
+  });
+
+  it("shutdown stops the recorder", async () => {
+    const { native } = installFakeNative();
+    const sdk = start();
+    await settle();
+    await sdk.shutdown();
+    client = null;
+    expect(native.replayStop).toHaveBeenCalled();
+  });
+});
+
+describe("breadcrumbs and triggers", () => {
+  it("buffers console lines and uploads them with the next exception", async () => {
+    installFakeNative();
+    const sdk = start();
+    console.info("cart restored");
+    expect((await exported()).some((r) => r.body === "cart restored")).toBe(false);
+    sdk.captureException(new Error("checkout failed"));
+    const records = await exported();
+    const line = records.find((r) => r.body === "cart restored");
+    expect(line).toBeDefined();
+    expect(line!.eventName).toBeUndefined();
+    expect(line!.attributes["log.source"]).toBe("console");
+    expect(line!.severityText).toBe("INFO");
+  });
+
+  it("log() is a console-signal record with log.source api", async () => {
+    installFakeNative();
+    const sdk = start({ recordAllSessions: true });
+    sdk.log("payment retried", "warn", { attempt: 2 });
+    const line = (await exported()).find((r) => r.body === "payment retried")!;
+    expect(line.attributes["log.source"]).toBe("api");
+    expect(line.attributes.attempt).toBe(2);
+    expect(line.severityNumber).toBe(13);
+  });
+
+  it("a tap from the native tracker is the click record of the mobile SDKs", async () => {
+    installFakeNative();
+    start({ recordAllSessions: true });
+    emitNative("TracewayTap", {
+      x: 120.4,
+      y: 300.6,
+      selector: 'ReactViewGroup[key="buy"]',
+      tag: "ReactViewGroup",
+      text: "Buy now",
+    });
+    const [click] = named(await exported(), "browser.user_action.click");
+    expect(click!.attributes["browser.css_selector"]).toBe('ReactViewGroup[key="buy"]');
+    expect(click!.attributes["app.widget.name"]).toBe("ReactViewGroup");
+    expect(click!.attributes["app.widget.text"]).toBe("Buy now");
+    expect(click!.attributes["app.screen.coordinate.x"]).toBe(120);
+    expect(click!.attributes["app.screen.coordinate.y"]).toBe(301);
+  });
+
+  it("captureUserActions: false listens for no taps", async () => {
+    installFakeNative();
+    start({ recordAllSessions: true, captureUserActions: false });
+    emitNative("TracewayTap", { x: 1, y: 1, selector: "View" });
+    expect(named(await exported(), "browser.user_action.click")).toHaveLength(0);
+  });
+
+  it("ignoreErrors and beforeCapture drop reports; a throwing beforeCapture keeps them", async () => {
+    installFakeNative();
+    const sdk = start({
+      ignoreErrors: ["Session expired"],
+      beforeCapture: (captured) => {
+        if (captured.message === "boom in callback") throw new Error("callback");
+        return captured.message !== "dropped by callback";
+      },
+    });
+    sdk.captureException(new Error("Session expired, log in again"));
+    sdk.captureException(new Error("dropped by callback"));
+    sdk.captureException(new Error("boom in callback"));
+    sdk.captureException(new Error("kept"));
+    const messages = named(await exported(), "exception").map(
+      (r) => r.attributes["exception.message"],
+    );
+    expect(messages).toEqual(["boom in callback", "kept"]);
+  });
+
+  it("a trigger from the app's collection settings streams replay when its event is tracked", async () => {
+    const { native } = installFakeNative();
+    const sdk = start({
+      collection: {
+        triggers: [
+          {
+            id: "checkout-failed",
+            steps: [{ match: { key: "event.name", op: "eq", value: "checkout_failed" } }],
+            actions: [{ type: "startReplay", durationSeconds: 60 }],
+          },
+        ],
+      },
+    });
+    await settle();
+    sdk.track("checkout_failed", { step: "payment" });
+    expect(native.replayApply).toHaveBeenLastCalledWith(
+      expect.objectContaining({ mode: "stream" }),
+    );
+    const [fired] = named(await exported(), "traceway.trigger.fired");
+    expect(fired!.attributes["traceway.trigger.id"]).toBe("checkout-failed");
+    expect(fired!.attributes["traceway.trigger.replay"]).toBe("true");
+  });
+});
+
+describe("the app's lifecycle", () => {
+  it("going to the background reports the session and flushes", async () => {
+    const { native } = installFakeNative();
+    start();
+    await settle();
+    logs.reset();
+    AppState.emit("background");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await client!.flush();
+    expect(native.replayStats).toHaveBeenCalled();
+    expect(
+      named(logs.getFinishedLogRecords(), "traceway.session.update").length,
+    ).toBeGreaterThan(0);
+  });
+
+  it("a session left idle past the timeout ends at its last activity and a new one starts", async () => {
+    const { native } = installFakeNative();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const sdk = start({ sessionTimeoutMs: 60_000 });
+      await settle();
+      const first = sdk.currentSessionId();
+      const leftAt = Date.now();
+      AppState.emit("background");
+      vi.setSystemTime(leftAt + 5 * 60_000);
+      AppState.emit("active");
+      const second = sdk.currentSessionId();
+      expect(second).not.toBe(first);
+      expect(native.replaySetSession).toHaveBeenCalledWith(null);
+      expect(native.replaySetSession).toHaveBeenLastCalledWith(second);
+      const records = await exported();
+      const end = named(records, "session.end").find(
+        (r) => r.attributes["session.id"] === first,
+      )!;
+      expect(end).toBeDefined();
+      expect(Math.round(end.hrTime[0] * 1000 + end.hrTime[1] / 1e6)).toBe(leftAt);
+      expect(
+        named(records, "session.start").some(
+          (r) => r.attributes["session.id"] === second,
+        ),
+      ).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("uncaught errors", () => {
+  function installErrorUtils() {
+    const previous = vi.fn();
+    let handler: (error: unknown, fatal?: boolean) => void = previous;
+    (globalThis as { ErrorUtils?: unknown }).ErrorUtils = {
+      getGlobalHandler: () => handler,
+      setGlobalHandler: (next: typeof handler) => (handler = next),
     };
-    const attrs = parsed.collectionFrames[0].stackTraces[0].attributes;
-    expect(attrs).toEqual({
-      "os.name": "ios",
-      "os.version": "17.4",
-      "screen.resolution": "394x852",
-    });
+    return { previous, raise: (error: unknown, fatal?: boolean) => handler(error, fatal) };
+  }
+
+  it("records a non-fatal error and hands it to the previous handler at once", async () => {
+    installFakeNative();
+    const { previous, raise } = installErrorUtils();
+    start();
+    const error = new Error("handler threw");
+    raise(error, false);
+    expect(previous).toHaveBeenCalledWith(error, false);
+    expect(named(await exported(), "exception")).toHaveLength(1);
   });
 
-  it("per-call attributes win over device attributes on key collision", async () => {
-    const client = createClient(20);
-    client.setDeviceAttributes({ "os.name": "ios", region: "device-default" });
-
-    client.addException({
-      traceId: null,
-      stackTrace: "Error: collision\n",
-      recordedAt: new Date().toISOString(),
-      attributes: { region: "user-override", tenant: "acme" },
-      isMessage: false,
-    });
-
-    await sleep(80);
-
-    const [, init] = (fetch as ReturnType<typeof vi.fn>).mock.calls[0];
-    const parsed = decodeBody((init as RequestInit).body) as {
-      collectionFrames: Array<{
-        stackTraces: Array<{ attributes?: Record<string, string> }>;
-      }>;
-    };
-    const attrs = parsed.collectionFrames[0].stackTraces[0].attributes;
-    expect(attrs).toEqual({
-      "os.name": "ios",
-      region: "user-override",
-      tenant: "acme",
-    });
+  it("a fatal error in a release build stores its clip, is sent, and then reaches the previous handler", async () => {
+    const { native } = installFakeNative();
+    const { previous, raise } = installErrorUtils();
+    start({ ignoreErrors: ["render failed"] });
+    await settle();
+    const error = new Error("render failed");
+    raise(error, true);
+    // Still being sent.
+    expect(previous).not.toHaveBeenCalled();
+    await settle(50);
+    expect(previous).toHaveBeenCalledWith(error, true);
+    const [exception] = named(logs.getFinishedLogRecords(), "exception");
+    // A crash is reported even when a filter names it.
+    expect(exception!.attributes["exception.message"]).toBe("render failed");
+    expect(exception!.attributes["exception.fatal"]).toBe("true");
+    expect(native.replayFlush).toHaveBeenCalledWith(
+      30_000,
+      exception!.attributes["traceway.exception.id"],
+      true,
+    );
   });
 
-  it("setDeviceAttributes({}) clears previously set attributes", async () => {
-    const client = createClient(20);
-    client.setDeviceAttributes({ "os.name": "ios" });
-    expect(client.bufferedDeviceAttributes()).toEqual({ "os.name": "ios" });
-    client.setDeviceAttributes({});
-    expect(client.bufferedDeviceAttributes()).toEqual({});
-
-    client.addException({
-      traceId: null,
-      stackTrace: "Error: cleared\n",
-      recordedAt: new Date().toISOString(),
-      isMessage: false,
-    });
-
-    await sleep(80);
-
-    const [, init] = (fetch as ReturnType<typeof vi.fn>).mock.calls[0];
-    const parsed = decodeBody((init as RequestInit).body) as {
-      collectionFrames: Array<{
-        stackTraces: Array<{ attributes?: Record<string, string> }>;
-      }>;
-    };
-    expect(parsed.collectionFrames[0].stackTraces[0].attributes).toBeUndefined();
+  it("in development a fatal error reaches the red box at once", () => {
+    installFakeNative();
+    (globalThis as { __DEV__?: boolean }).__DEV__ = true;
+    const { previous, raise } = installErrorUtils();
+    start();
+    const error = new Error("dev crash");
+    raise(error, true);
+    expect(previous).toHaveBeenCalledWith(error, true);
   });
 
-  it("flush forces a sync immediately", async () => {
-    const client = createClient(60_000);
-    client.addException({
-      traceId: null,
-      stackTrace: "Error: flush me\n",
-      recordedAt: new Date().toISOString(),
-      isMessage: false,
-    });
+  it("shutdown puts the previous handler back", async () => {
+    installFakeNative();
+    const { previous, raise } = installErrorUtils();
+    const sdk = start();
+    await sdk.shutdown();
+    client = null;
+    const before = logs.getFinishedLogRecords().length;
+    raise(new Error("after shutdown"), false);
+    expect(previous).toHaveBeenCalledTimes(1);
+    expect(logs.getFinishedLogRecords()).toHaveLength(before);
+  });
+});
 
-    await client.flush();
-    expect(fetch).toHaveBeenCalledTimes(1);
+describe("selectorMatches", () => {
+  it("matches the tapped selector, its end and its parts", () => {
+    const tapped = 'ReactViewGroup > ReactViewGroup[key="buy"] > ReactTextView';
+    expect(selectorMatches(tapped, tapped)).toBe(true);
+    expect(selectorMatches(tapped, "ReactTextView")).toBe(true);
+    expect(selectorMatches(tapped, 'ReactViewGroup[key="buy"]')).toBe(true);
+    expect(selectorMatches(tapped, "Text")).toBe(false);
+    expect(selectorMatches(undefined, "ReactTextView")).toBe(false);
+    expect(selectorMatches(tapped, "")).toBe(false);
   });
 });

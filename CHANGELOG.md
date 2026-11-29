@@ -4,7 +4,56 @@
 
 All ten workspace packages move to 2.1.0 together, as the repo releases them: the browser packages (`core`,
 `opamp`, `frontend`, `react`, `vue`, `svelte`, `jquery`) and `react-native`, `sourcemap-upload` and
-`bundler-plugin`. `@tracewayapp/react-native` only shares the version number; its API did not change.
+`bundler-plugin`. `@tracewayapp/react-native` is rebuilt in this release: see React Native below.
+
+### React Native (`@tracewayapp/react-native`): OpenTelemetry from JavaScript, session replay from the native SDKs
+
+2.0 and 1.x posted reports to `/api/report` and recorded no screen. 2.1.0 is a new SDK with the same package name.
+
+- **Telemetry is the browser SDK's pipeline.** Exceptions, messages, console and `log()` lines, navigation, taps,
+  `track`/`recordAction` and session events are OTLP log records; requests are OTLP CLIENT spans; aggregates are OTLP
+  metrics. The router, the collection settings (`ControlState`), the trigger engine, captures and the OpAMP client
+  are the ones `@tracewayapp/frontend` runs, built into this package from the same source files, so a rule, trigger
+  or capture means the same on both. `/api/report` is no longer called.
+- **Session replay** comes from the wireframe recorder of the Traceway Android and iOS SDKs 2.1.0, through a native
+  module of this package (`android/`, `ios/`, autolinked): it reads the native views React Native renders to, turns
+  them into rrweb events and uploads them to `/api/recordings` itself. JavaScript tells it the session, the replay
+  settings and when an exception needs its clip (30 seconds by default); `recordAllSessions`, a rule, a trigger or a
+  capture streams the session. Both SDKs are dependencies of the module: `com.tracewayapp:traceway` 2.1.0 from Maven
+  on Android, the traceway-ios Swift package 2.1.0 on iOS. Without the native module (Expo Go) telemetry is sent and
+  the screen is not recorded.
+- **Start API**: `init({ token: "YOUR_TOKEN" })` and `<TracewayProvider token="…" baseUrl="…">`, as in the browser
+  packages. `init("token@https://host/api/report", options)` and the `connectionString` prop still work, deprecated.
+- **New**: `log`, `track`, `metric`, `count`, `setMetricDimension`, `setRoute`, `startInteraction`, `tracer`,
+  `refreshConfig`, `shutdown`, `getInstanceId`, `currentSessionId`; `captureException(error, attributes)` and
+  `captureMessage(message, attributes)`; `recordNavigation(path, action?, from?, route?)`; options `collection`,
+  `remoteConfig`, `sessionRecording`, `recordAllSessions`, `replayImages`, `fps`, `maxBufferFrames`,
+  `sessionTimeoutMs`, `captureUserActions`, `captureMetrics`, `captureUnhandledRejections`,
+  `propagateTraceHeaderCorsUrls`, `environment`, `serviceName`, `attributes`, `errorLimits`.
+- **`<TracewayMask>`** hides what it wraps from the replay (text as `*`, pictures as placeholders; `mode="blank"`
+  records an empty box). It is a `View` with `testID="traceway-mask"` / `"traceway-blank"`, the marker the native
+  recorders read, so the `testID` alone does the same.
+- **Sessions** follow the mobile SDKs: one per run of the app, continued after a restart or a return from the
+  background within 15 minutes (`sessionTimeoutMs`), an hour at the longest. A session an earlier run left open is
+  ended at its last activity.
+- **Taps** reported by the native touch tracker are `browser.user_action.click` records with the mobile attributes
+  (`app.widget.*`, `app.screen.coordinate.*`).
+- **Requests** are traced from `XMLHttpRequest`, which React Native's `fetch` is built on, so each request is one
+  span. `traceparent` goes to the URLs named in `propagateTraceHeaderCorsUrls`; the `traceway-trace-id` header is
+  gone, and `distributedTraceHosts` now names hosts that get `traceparent`.
+- **Unhandled promise rejections** are reported on Hermes (`captureUnhandledRejections`, on by default).
+- **A fatal JavaScript error** in a release build is handed to React Native's handler once its report was sent, or
+  after two seconds; it is reported whatever `ignoreErrors`, `beforeCapture` and the error limits say.
+- **Still working from 1.x**: `captureExceptionWithAttributes`, `setDeviceAttributes` (now `setAttributes`),
+  `recordNavigation(from, to)` (read the 1.x way when its second argument is not a navigation action),
+  `TracewayErrorBoundary`, `useTraceway`, `useTracewayAttributes`, `TracewayAttributes`, `formatStackTrace`,
+  `DEFAULT_IGNORE_PATTERNS`. Ignored with one warning: `debounceMs`, `retryDelayMs`, `eventsWindowMs`,
+  `eventsMaxCount`, `captureDeviceInfo`. Removed: `collectSyncDeviceInfo`, `DISTRIBUTED_TRACE_HEADER`,
+  `getActiveDistributedTraceId`.
+- **Requirements**: React Native 0.76 or later; the app has to be rebuilt (`pod install`; a development build for
+  Expo). Remote collection settings need a Traceway server that serves them to React Native projects.
+- `@tracewayapp/opamp`: the wire codec no longer needs `TextEncoder`/`TextDecoder` (Hermes got `TextDecoder` late);
+  `utf8Encode` and `utf8Decode` are exported.
 
 ### New start API (`@tracewayapp/frontend`, React, Vue, Svelte, jQuery)
 
