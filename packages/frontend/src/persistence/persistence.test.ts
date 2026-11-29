@@ -74,6 +74,28 @@ describe("Outbox", () => {
   });
 });
 
+describe("Outbox size", () => {
+  it("keeps at most 8 MiB of batches, the newest: the oldest are dropped unsent", async () => {
+    const sent: string[] = [];
+    const outbox = new Outbox("tok", async (_kind, body) => {
+      sent.push(body.slice(0, 8));
+      return "retry";
+    });
+    // 30 batches of 512 K characters, as a flush of restored records makes them: 15 MiB.
+    for (let i = 0; i < 30; i++)
+      await outbox.add("logs", String(i).padStart(8, "0") + "x".repeat(512 * 1024 - 8));
+
+    await outbox.drain();
+    const kept = await listByToken(OUTBOX_STORE, "tok");
+    const chars = kept.reduce((sum, batch) => sum + batch.body.length, 0);
+    expect(chars).toBeLessThanOrEqual(8 * 1024 * 1024);
+    expect(kept).toHaveLength(16);
+    expect(kept[kept.length - 1]!.body.slice(0, 8)).toBe("00000029");
+    // The oldest batch that is kept is the one tried first.
+    expect(sent).toEqual(["00000014"]);
+  });
+});
+
 describe("BufferStore", () => {
   const record = (name: string, timeMs: number) => ({
     timeMs,
