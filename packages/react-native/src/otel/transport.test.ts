@@ -49,7 +49,7 @@ describe("OtlpHttpSender", () => {
     expect(calls[1]![1].headers["Content-Encoding"]).toBeUndefined();
   });
 
-  it("retries a request the server could not take after 5, 30 and 120 seconds, then drops it", async () => {
+  it("retries a request the server answered with 503 after 5, 30 and 120 seconds, then drops it", async () => {
     const fetchImpl = vi.fn<FetchLike>(async () => ({ ok: false, status: 503 }));
     const sender = new OtlpHttpSender(URL, headers, fetchImpl);
     await sender.send("{}");
@@ -149,17 +149,112 @@ describe("OtlpHttpSender", () => {
     }
     expect(fetchImpl).toHaveBeenCalledTimes(5);
     expect({ pending: sender.pending(), dropped: sender.dropped }).toEqual({ pending: 1, dropped: 0 });
-    // The retries stay where they were: 5 seconds after the first failure, then 30 seconds later.
+    // The retries stay where they were: 5 seconds after the first failure, then 10 seconds later.
     await vi.advanceTimersByTimeAsync(2_999);
     expect(fetchImpl).toHaveBeenCalledTimes(5);
     await vi.advanceTimersByTimeAsync(1);
     expect(fetchImpl).toHaveBeenCalledTimes(6);
     online = true;
-    await vi.advanceTimersByTimeAsync(29_999);
+    await vi.advanceTimersByTimeAsync(9_999);
     expect(fetchImpl).toHaveBeenCalledTimes(6);
     await vi.advanceTimersByTimeAsync(1);
     expect(fetchImpl).toHaveBeenCalledTimes(7);
     expect({ pending: sender.pending(), dropped: sender.dropped }).toEqual({ pending: 0, dropped: 0 });
+  });
+
+  it("a request that got no answer is tried again after 5 s, doubling to 5 minutes, until it is sent (js-f1)", async () => {
+    let online = false;
+    const start = Date.now();
+    const at: number[] = [];
+    const sent: string[] = [];
+    const sender = new OtlpHttpSender(URL, headers, async (_url, init) => {
+      at.push((Date.now() - start) / 1000);
+      if (!online) throw new Error("Network request failed");
+      sent.push(String(init.body));
+      return { ok: true, status: 200 };
+    });
+    await sender.send("report");
+    // Ten minutes without a connection: the phone was in a tunnel, a lift, a plane.
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect({ pending: sender.pending(), dropped: sender.dropped }).toEqual({ pending: 1, dropped: 0 });
+    online = true;
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(at).toEqual([0, 5, 15, 35, 75, 155, 315, 615]);
+    expect(sent).toEqual(["report"]);
+    expect({ pending: sender.pending(), dropped: sender.dropped }).toEqual({ pending: 0, dropped: 0 });
+  });
+
+  it("the wait without an answer stays at 5 minutes, and starts again at 5 s once the server answered (js-f1)", async () => {
+    let online = false;
+    const start = Date.now();
+    const at: number[] = [];
+    const sender = new OtlpHttpSender(URL, headers, async () => {
+      at.push((Date.now() - start) / 1000);
+      if (!online) throw new Error("Network request failed");
+      return { ok: true, status: 200 };
+    });
+    await sender.send("first");
+    await vi.advanceTimersByTimeAsync(1_500_000);
+    expect(at).toEqual([0, 5, 15, 35, 75, 155, 315, 615, 915, 1215]);
+    online = true;
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(at).toHaveLength(11);
+    expect(sender.pending()).toBe(0);
+    online = false;
+    at.length = 0;
+    await sender.send("second");
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(at).toEqual([1515, 1520, 1530]);
+    expect({ pending: sender.pending(), dropped: sender.dropped }).toEqual({ pending: 1, dropped: 0 });
+  });
+
+  it("an upload that is not answered within 30 seconds is tried again on the same schedule (js-f1)", async () => {
+    const start = Date.now();
+    const at: number[] = [];
+    const sender = new OtlpHttpSender(URL, headers, () => {
+      at.push((Date.now() - start) / 1000);
+      return at.length <= 4 ? new Promise(() => {}) : Promise.resolve({ ok: true, status: 200 });
+    });
+    void sender.send("report");
+    // Each attempt waits 30 seconds for an answer, then 5, 10, 20 and 40 seconds.
+    await vi.advanceTimersByTimeAsync(195_000);
+    expect(at).toEqual([0, 35, 75, 125, 195]);
+    expect({ pending: sender.pending(), dropped: sender.dropped }).toEqual({ pending: 0, dropped: 0 });
+  });
+
+  it("attempts without an answer between 503s use up none of the three retries, and the 503s keep theirs (js-f1)", async () => {
+    const answers = [503, 0, 0, 503, 0, 503, 503, 200];
+    const start = Date.now();
+    const at: number[] = [];
+    const sender = new OtlpHttpSender(URL, headers, async () => {
+      at.push((Date.now() - start) / 1000);
+      const status = answers[at.length - 1]!;
+      if (status === 0) throw new Error("Network request failed");
+      return { ok: status === 200, status };
+    });
+    await sender.send("report");
+    await vi.advanceTimersByTimeAsync(600_000);
+    // 503: 5 s. No answer twice: 5 and 10 s. 503: 30 s. No answer: 5 s again. 503: 120 s. The fourth 503 drops it.
+    expect(at).toEqual([0, 5, 10, 20, 50, 55, 175]);
+    expect({ pending: sender.pending(), dropped: sender.dropped }).toEqual({ pending: 0, dropped: 1 });
+  });
+
+  it("a flush before a retry is due is not counted for a request the server answered with 503 either (js-f1)", async () => {
+    const start = Date.now();
+    const at: number[] = [];
+    const sender = new OtlpHttpSender(URL, headers, async () => {
+      at.push((Date.now() - start) / 1000);
+      return { ok: false, status: 503 };
+    });
+    await sender.send("report");
+    for (let i = 0; i < 4; i++) {
+      await vi.advanceTimersByTimeAsync(500);
+      await sender.flush();
+    }
+    expect({ pending: sender.pending(), dropped: sender.dropped }).toEqual({ pending: 1, dropped: 0 });
+    await vi.advanceTimersByTimeAsync(200_000);
+    expect(at).toEqual([0, 0.5, 1, 1.5, 2, 5, 35, 155]);
+    expect({ pending: sender.pending(), dropped: sender.dropped }).toEqual({ pending: 0, dropped: 1 });
   });
 
   it("stop forgets what is queued and sends nothing more", async () => {

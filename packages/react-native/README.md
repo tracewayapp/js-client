@@ -374,7 +374,7 @@ See the [React Native guide](https://docs.tracewayapp.com/client/react-native) f
 
 Limits worth knowing:
 
-- Telemetry waiting to be sent is kept in memory. What is queued when the app is killed is lost; a failed upload (no connection, no answer within 30 seconds, a 429 or 5xx) is retried after 5, 30 and 120 seconds while the app runs, then dropped.
+- Telemetry waiting to be sent is kept in memory (at most 50 requests and 4 MiB per signal; the oldest go first). What is queued when the app is killed is lost. While the app runs, an upload that got no answer (no connection, or none within 30 seconds) is tried again after 5 seconds, then 10, 20 and so on up to every 5 minutes, until the server answers. An upload the server answered with a 429 or 5xx is retried after 5, 30 and 120 seconds, then dropped.
 - A React Native app must not also start the native Traceway Android or iOS SDK with `screenCapture` on: one recorder runs per process, and the first to start keeps the screen.
 - Native crashes (a crash outside JavaScript) are not reported by this package, and it has none of the native SDKs' app vitals: app start, time to display, slow and frozen frames, hangs, memory.
 - An app built with React Native's legacy-module interop compiled out has no native module, and so no replay.

@@ -8,7 +8,11 @@ import { debugLog, guarded } from "@tracewayapp/core";
 import { gzipSync, strToU8 } from "fflate";
 import { logsToJson, spansToJson } from "../pipeline.js";
 
+/** The waits before a request the server answered with 429 or 5xx is sent again; after the last it is dropped. */
 const RETRY_DELAYS_MS = [5_000, 30_000, 120_000];
+/** The wait after an attempt that got no answer: it doubles with each one in a row, up to five minutes. */
+const UNANSWERED_DELAY_MS = 5_000;
+const UNANSWERED_DELAY_MAX_MS = 300_000;
 const PERMANENT_FAILURES = new Set([400, 401, 403, 404, 413, 422]);
 /** Requests kept while the server cannot be reached: the oldest go first. */
 const MAX_QUEUED_REQUESTS = 50;
@@ -30,6 +34,7 @@ export type FetchLike = (
 
 interface Pending {
   body: string;
+  /** How many of `RETRY_DELAYS_MS` the server's 429 and 5xx answers have used up. */
   attempts: number;
   /** The body of an attempt after the first, for a payload that states when it is sent. */
   again?: () => string;
@@ -38,10 +43,13 @@ interface Pending {
 
 /**
  * Posts OTLP/HTTP JSON to one endpoint, one request at a time, gzipped: by fflate here, or by React Native where
- * it compresses a body itself (`nativeGzip`, Android). A request the server could not take
- * (no connection, no answer within 30 seconds, 429, 5xx) is kept and sent again after 5, 30 and 120 seconds, then
- * dropped; a request it refused for good is dropped at once. The queue is in memory: what is in it when the app is
- * killed is lost.
+ * it compresses a body itself (`nativeGzip`, Android). A request that got no answer (no connection, or none
+ * within 30 seconds) is kept and tried again after 5 seconds, then 10, 20 and so on up to every 5 minutes, until
+ * the server answers: a phone is offline for longer than any fixed number of retries. A request the server
+ * answered with 429 or 5xx is sent again after 5, 30 and 120 seconds, then dropped, so that one request the server
+ * keeps failing on does not hold the others back for good; a request it refused for good is dropped at once. The
+ * queue is in memory and bounded (50 requests, 4 MiB, the oldest go first): what is in it when the app is killed
+ * is lost.
  */
 export class OtlpHttpSender {
   private queue: Pending[] = [];
@@ -50,8 +58,10 @@ export class OtlpHttpSender {
   private timer: ReturnType<typeof setTimeout> | null = null;
   /** When the retry that `timer` waits for is due. */
   private retryAt = 0;
-  /** A flush cut the wait for a retry short: the attempt it makes is not one of the batch's three. */
+  /** A flush cut the wait for a retry short: the attempt it makes is not counted, whatever comes of it. */
   private early = false;
+  /** Attempts in a row that got no answer; any answer of the server sets it back to none. */
+  private unanswered = 0;
   private stopped = false;
   /** Requests given up on, for `traceway.collection.health`. */
   dropped = 0;
@@ -129,10 +139,13 @@ export class OtlpHttpSender {
       );
       next.tried = true;
       if (this.stopped) return;
-      if (outcome === "retry") {
+      if (outcome !== "unanswered") this.unanswered = 0;
+      if (outcome === "retry" || outcome === "unanswered") {
         const delay = early
           ? Math.max(0, this.retryAt - Date.now())
-          : RETRY_DELAYS_MS[next.attempts++];
+          : outcome === "unanswered"
+            ? Math.min(UNANSWERED_DELAY_MS * 2 ** this.unanswered++, UNANSWERED_DELAY_MAX_MS)
+            : RETRY_DELAYS_MS[next.attempts++];
         if (delay === undefined) {
           this.remove(next);
           this.dropped++;
@@ -157,7 +170,7 @@ export class OtlpHttpSender {
     this.queuedChars -= entry.body.length;
   }
 
-  private async post(body: string): Promise<"sent" | "retry" | "drop"> {
+  private async post(body: string): Promise<"sent" | "retry" | "unanswered" | "drop"> {
     try {
       const headers: Record<string, string> = {
         ...this.headers(),
@@ -182,7 +195,7 @@ export class OtlpHttpSender {
       }
       return "retry";
     } catch {
-      return "retry";
+      return "unanswered";
     }
   }
 

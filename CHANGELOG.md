@@ -327,11 +327,16 @@ Fixes:
   the SDK's OpenTelemetry jars and React Native's `jspecify` both carry. An app without Expo sets both by hand.
 - **Requirements**: React Native 0.76 or later; the app has to be rebuilt (`pod install`; a development build for
   Expo). Remote collection settings need a Traceway server that serves them to React Native projects.
-- **Uploads**: a request that is not answered within 30 seconds counts as failed and is retried like any other
-  (after 5, 30 and 120 seconds). A connection that died without a reset used to leave the request pending for
+- **Uploads**: a request that is not answered within 30 seconds counts as failed and is tried again like one that
+  found no connection. A connection that died without a reset used to leave the request pending for
   good: nothing more was sent until the app restarted, and `flush()` and `shutdown()` never resolved. A flush (the
   app going to the background or coming back, `flush()`) that tries a waiting batch before its retry is due no
   longer uses up one of its retries: a few switches without a connection used to drop a report within seconds.
+- **Uploads without a connection**: an upload that got no answer (no connection, or none within 30 seconds) is
+  tried again after 5 seconds, then 10, 20 and so on up to every 5 minutes, and stays queued until the server
+  answers or the queue's bounds (50 requests, 4 MiB, the oldest first) push it out. It used to be dropped after
+  three retries, 155 seconds without a connection: a report from a phone in a tunnel was lost. An upload the server
+  answered with a 429 or 5xx is still retried after 5, 30 and 120 seconds and then dropped.
 - A trigger whose `emit` action emits the event the trigger itself matches stops after four rounds, as in the
   browser. It recursed until the stack overflowed: one tracked event became several hundred records, each with a
   write to native storage.

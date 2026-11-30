@@ -423,8 +423,9 @@ at import time.
   is in the background; in the foreground the 30 s check counts as activity.
 - `otel/transport.ts`: OTLP/HTTP JSON over `fetch`, gzipped (with fflate on iOS; on Android React Native's networking
   compresses a text body that says `Content-Encoding: gzip` and takes that header off a binary one, so there it is
-  handed the text), one request at a time per endpoint, retried
-  after 5/30/120 s, 50 requests kept in memory. There is no outbox on disk.
+  handed the text), one request at a time per endpoint. No answer (no connection, none within 30 s): tried again
+  after 5 s doubling to 5 min, never dropped for it. A 429 or 5xx: retried after 5/30/120 s, then dropped. 50
+  requests and 4 MiB kept in memory. There is no outbox on disk.
 - `otel/binary-fetch.ts`: the OpAMP exchange over `XMLHttpRequest` with `responseType = "arraybuffer"`, because
   `Response.arrayBuffer()` is not there on every React Native version.
 - `metrics/metrics-recorder.ts`: `core`'s `MetricAggregator` and `encodeMetrics` with the mobile metric names
