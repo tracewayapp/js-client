@@ -363,7 +363,7 @@ text node, so both `maskEvent` and the image sanitiser tell it by its parent. `r
 (`inlineImages` stays off); `always` runs `ImageInliner` (`replay/inline-images.ts`) on full snapshots, which sets
 rrweb's `rr_dataURL` on serialized `<img>` nodes from an offscreen canvas (displayed size; alpha
 scanned at every size, PNG ≤ 192 px with alpha, never JPEG, else JPEG 0.45 ≤ 384 px; ≤ 48 KiB after one half-size
-retry, LRU of 128, 4 MiB per session kept in
+retry, LRU of 128, 4 MiB per session, counted when a segment is taken for upload and kept in
 sessionStorage across pages, 16 ms per event) and never touches the page's elements. A picture that taints the
 canvas (another origin, loaded without `crossorigin`) is loaded again by `loadWithCors`: an `Image` of the SDK's own
 with `crossOrigin = "anonymous"`, the page image's `referrerPolicy` and `fetchpriority=low`, at most 16 at a time.

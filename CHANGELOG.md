@@ -66,7 +66,8 @@ All ten workspace packages move to 2.1.0 together, as the repo releases them: th
   most 192 px. A replay segment holds at most 128 KiB (131,072 characters) of copies: a segment that would go over
   it loses its copies and keeps the URL references (`src`, `srcset`, `poster`, SVG `href`), so it replays exactly as
   under `"wifi"`, and the next segment starts with its own allowance. `"always"` never shows fewer pictures than
-  `"wifi"`. Session events carry `traceway.replay.images` and `traceway.replay.image_bytes`.
+  `"wifi"`. The 4 MiB count the copies a session's uploads have carried. Session events carry
+  `traceway.replay.images` and `traceway.replay.image_bytes`.
 - `replayImages` (`"off" | "wifi" | "always"`, `TracewayImagePolicy`, default `"always"`; in the React, Vue, Svelte
   and jQuery options too) is the ceiling of `replay.images`, as on the mobile SDKs: the lower of the two applies
   (`off` < `wifi` < `always`), so no Data Collection rule can put pictures into the replay that the code ruled out.
@@ -280,6 +281,13 @@ Fixes:
   one within a second was suppressed as a repeat of the first.
 - `init()` that fails for the same reason again (no token: a provider that mounts again, a call in a render path)
   warns once, not on every call; also in `@tracewayapp/react-native`.
+- `replay.images: "always"`: a session's 4 MiB of picture copies count what its uploads have carried. A copy was
+  counted when it was made, so a session that buffers (nothing uploaded until an error) spent the 4 MiB on
+  snapshots that never left the device: after about twenty minutes of pages with pictures, an exception's clip
+  had none, and `traceway.replay.image_bytes` reported bytes that were never sent. A segment's copies now count
+  when the segment is taken for upload; one the buffer lets go of counts nothing. A copy is added while the
+  uploaded total, what its segment already holds and the copy fit in 4 MiB, so a streaming session ends within one
+  segment (128 KiB) of where it did.
 
 ### React Native (`@tracewayapp/react-native`): OpenTelemetry from JavaScript, session replay from the native SDKs
 

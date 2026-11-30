@@ -7,13 +7,15 @@ import type {
   RecordingsTransport,
 } from "../transport/recordings.js";
 
-/** `[session id, bytes]` of pictures the session's recording carries, so the 4 MiB last across its pages. */
+/** `[session id, bytes]` of pictures the session's uploads have carried, so the 4 MiB last across its pages. */
 const IMAGE_BYTES_KEY = "traceway:replay-image-bytes";
 
 interface BufferedSegment {
   segment: RecordingSegment;
   endedAtMs: number;
   bytes: number;
+  /** Charges the session for the segment's pictures: called when it is uploaded, never when it is let go of. */
+  markExposed: () => void;
 }
 
 export interface ReplayApplyOptions {
@@ -109,9 +111,13 @@ export class ReplayController {
     this.trim();
     const since = Date.now() - lookbackMs;
     const out: RecordingSegment[] = [];
+    // For each segment of `out`: its pictures count for the session once the transport took it.
+    const exposes: Array<() => void> = [];
+    const onAdmitted = (segment: RecordingSegment) => exposes[out.indexOf(segment)]?.();
     const kept: BufferedSegment[] = [];
     for (const entry of this.buffered) {
       if (entry.endedAtMs >= since) {
+        exposes[out.length] = entry.markExposed;
         out.push({ ...entry.segment, ...(exceptionId ? { exceptionId } : {}) });
       } else kept.push(entry);
     }
@@ -123,6 +129,7 @@ export class ReplayController {
       const drained = this.recorder.drainCurrent();
       this.recorder.startFresh();
       if (drained) {
+        exposes[out.length] = drained.markExposed;
         out.push({
           sessionId: session.id,
           segmentIndex: this.currentIndex ?? this.session.nextSegmentIndex(),
@@ -132,9 +139,11 @@ export class ReplayController {
           ...(exceptionId ? { exceptionId } : {}),
         });
         this.currentIndex = null;
+      }
+      if (out.length > 0) {
+        this.lastFlushSegments = this.transport.send(out, { unloading, onAdmitted });
         this.persistImageBytes(session.id);
       }
-      if (out.length > 0) this.lastFlushSegments = this.transport.send(out, { unloading });
       return;
     }
 
@@ -154,16 +163,15 @@ export class ReplayController {
       // An exception's clip is played on its own. After the segment left with the hidden tab, or the session
       // ended, what was recorded since has no full snapshot to play it on: it is not sent, and the exception's
       // replay status says that no clip could be made.
-      if (segment.sessionId || (exceptionId && partial.events.some((event) => event.type === 2)))
+      if (segment.sessionId || (exceptionId && partial.events.some((event) => event.type === 2))) {
+        exposes[out.length] = partial.markExposed;
         out.push(segment);
+      }
     }
-    if (out.length > 0)
-      this.lastFlushSegments = this.transport.send(out, {
-        unloading,
-        onAdmitted: segment => {
-          if (partial && segment.events === partial.events) partial.markExposed();
-        },
-      });
+    if (out.length > 0) {
+      this.lastFlushSegments = this.transport.send(out, { unloading, onAdmitted });
+      if (session) this.persistImageBytes(session.id);
+    }
   }
 
   /** The session ended: the in-progress segment is closed out under it. */
@@ -173,7 +181,7 @@ export class ReplayController {
     this.currentIndex = null;
   }
 
-  /** Bytes of pictures this session's recording carries (`replay.images = "always"`). */
+  /** Bytes of pictures this session's uploads have carried (`replay.images = "always"`). */
   imageBytes(): number {
     return this.recorder.images.bytes;
   }
@@ -213,14 +221,13 @@ export class ReplayController {
   }
 
   private handleSegment(
-    segment: { events: unknown[]; startedAt: string; endedAt: string },
+    segment: { events: unknown[]; startedAt: string; endedAt: string; markExposed: () => void },
     unloading: boolean,
   ): void {
     const session = this.session.current();
     if (!session || segment.events.length === 0) return;
     const index = this.currentIndex ?? this.session.nextSegmentIndex();
     this.currentIndex = null;
-    this.persistImageBytes(session.id);
     const payload: RecordingSegment = {
       sessionId: session.id,
       segmentIndex: index,
@@ -230,7 +237,8 @@ export class ReplayController {
     };
 
     if (this.mode === "stream") {
-      this.transport.send([payload], { unloading });
+      this.transport.send([payload], { unloading, onAdmitted: segment.markExposed });
+      this.persistImageBytes(session.id);
       return;
     }
     if (this.mode === "buffer") {
@@ -239,6 +247,7 @@ export class ReplayController {
         segment: payload,
         endedAtMs: Date.parse(segment.endedAt) || Date.now(),
         bytes,
+        markExposed: segment.markExposed,
       });
       this.bufferedBytes += bytes;
       this.trim();

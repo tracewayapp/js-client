@@ -388,9 +388,10 @@ reference, as under `"wifi"`:
 - **It fits.** It is drawn at its displayed size: a picture with transparency as PNG at most 192 px on the longest
   side (never JPEG, which would replay its transparent pixels as black), any other as JPEG at quality 0.45 at most
   384 px. One larger than 48 KiB is tried once at half the size and otherwise left as a URL. The SDK keeps up to 128
-  pictures for the next snapshots (the one used longest ago makes room), adds at most 4 MiB of them to a session's
-  recording and 128 KiB to a segment (below), and spends at most 16 ms on them per snapshot; what is left is added
-  at the next snapshot.
+  pictures for the next snapshots (the one used longest ago makes room), adds at most 128 KiB of them to a segment
+  (below) and stops adding them once a session's uploads have carried 4 MiB (a segment that is buffered and never
+  uploaded does not count), and spends at most 16 ms on them per snapshot; what is left is added at the next
+  snapshot.
 
 Where the browser allows it (a Worker with `OffscreenCanvas` and `createImageBitmap`), the scaling and encoding run
 in a Worker of the SDK's own, and the page's main thread only hands it each picture. The Worker also gzips the replay
@@ -404,7 +405,8 @@ is closing compresses what fits its last upload at once, on the main thread. rrw
 as always.
 
 The browser has no network type check: `"wifi"` behaves like the mobile SDKs on a metered network. Session events
-carry `traceway.replay.images` (the policy that applies, ceiling included) and `traceway.replay.image_bytes`.
+carry `traceway.replay.images` (the policy that applies, ceiling included) and `traceway.replay.image_bytes`, the
+characters of copies the session's uploads have carried.
 
 With `"always"`, a replay segment holds at most 128 KiB (131,072 characters) of these copies, counting every
 occurrence of a copy in its snapshot. A segment that would go over it loses the copies and nothing else:

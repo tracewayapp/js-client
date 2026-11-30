@@ -52,7 +52,9 @@ export class ReplaySegmentImages {
   overflowed = false;
   /** The segment is no longer recorded (completed, uploaded or dropped): a copy that arrives later is not added. */
   closed = false;
+  /** The characters of the copies it holds. */
   private bytes = 0;
+  /** How many of them an upload has carried, and the session is charged for. */
   private exposedBytes = 0;
   private copies: Record<string, unknown>[] = [];
   private pendingLayout: BoxedImage[] = [];
@@ -66,28 +68,38 @@ export class ReplaySegmentImages {
     this.pendingLayout = this.pendingLayout.filter(image => !this.size(image));
   }
 
-  // A partial segment may already have been uploaded by an earlier error.
-  expose(): void {
+  /**
+   * The segment as it stands was taken for upload, whole or the part recorded so far (an earlier error's clip).
+   * Returns the bytes of its copies that no upload carried before: the session is charged for them now.
+   */
+  expose(): number {
+    const sent = this.bytes - this.exposedBytes;
     this.exposedBytes = this.bytes;
+    return sent;
+  }
+
+  /** The bytes of its copies that no upload has carried yet. */
+  unsent(): number {
+    return this.bytes - this.exposedBytes;
   }
 
   close(): void {
     this.closed = true;
   }
 
-  /** Returns the adjustment to the session budget. Refund images removed before any partial export. */
-  add(attrs: Record<string, unknown>, url: string): number {
-    if (this.overflowed) return 0;
+  add(attrs: Record<string, unknown>, url: string): void {
+    if (this.overflowed) return;
     if (this.bytes + url.length <= MAX_SEGMENT_IMAGE_BYTES) {
       this.bytes += url.length;
       attrs.rr_dataURL = url;
       this.copies.push(attrs);
-      return url.length;
+      return;
     }
     this.overflowed = true;
     for (const copy of this.copies) delete copy.rr_dataURL;
     this.copies = [];
-    return this.exposedBytes - this.bytes;
+    // What an earlier upload carried stays charged; the rest was never counted.
+    this.bytes = this.exposedBytes;
   }
 
   /** An `<img>` whose inline source was removed keeps the size it has on the page. */
@@ -201,7 +213,12 @@ interface Waiting {
  * of this per recorder event, and at most 16 copies at a time; a picture left over is copied at the next snapshot.
  */
 export class ImageInliner {
-  /** What this session's recording carries of pictures; past 4 MiB, images stay URL references. */
+  /**
+   * What this session's uploads have carried of pictures; past 4 MiB, images stay URL references. A segment's copies
+   * count when the segment is taken for upload (`ReplaySegmentImages.expose`), not when they are made: a session
+   * that buffers used to spend the 4 MiB on snapshots that never left the device, and a later exception's clip had
+   * no pictures.
+   */
   bytes = 0;
   private readonly resources = new WeakMap<HTMLImageElement, object>();
   private readonly encoded = new Map<object, { key: string; url: string }>();
@@ -398,8 +415,9 @@ export class ImageInliner {
   }
 
   private place(attributes: Record<string, unknown>, url: string, segment?: ReplaySegmentImages): void {
-    if (url && this.bytes + url.length <= MAX_SESSION_IMAGE_BYTES) {
-      if (segment) this.bytes += segment.add(attributes, url);
+    // Room for what was uploaded, what this segment would add to it, and this copy.
+    if (url && this.bytes + (segment?.unsent() ?? 0) + url.length <= MAX_SESSION_IMAGE_BYTES) {
+      if (segment) segment.add(attributes, url);
       else {
         attributes.rr_dataURL = url;
         this.bytes += url.length;
