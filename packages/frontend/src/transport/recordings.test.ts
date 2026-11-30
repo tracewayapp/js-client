@@ -1,5 +1,6 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { gunzipSync, gzipSync, strFromU8, strToU8 } from "fflate";
+import { RefusalGate, RefusalGates } from "@tracewayapp/core";
 import { RecordingsTransport } from "./recordings.js";
 
 function response(
@@ -182,5 +183,132 @@ describe("RecordingsTransport", () => {
       (fetchImpl.mock.calls[0] as unknown as [string, RequestInit])[1]
         .keepalive,
     ).toBe(true);
+  });
+});
+
+describe("a recordings endpoint that refuses the token or the address (backoff)", () => {
+  const segment = (index: number) => ({ sessionId: "s", segmentIndex: index, events: [{ type: 3 }] });
+  /** The seconds since `start` at which each request left. */
+  let at: number[];
+  let start: number;
+
+  /** A transport whose server answers the requests with `statuses`, in order. */
+  function refusing(statuses: number[], gate = new RefusalGate("u")) {
+    const fetchImpl = vi.fn(async (_url: unknown, _init?: RequestInit) => {
+      at.push((Date.now() - start) / 1000);
+      return response(statuses[Math.min(at.length, statuses.length) - 1]!, { "Retry-After": "5" });
+    });
+    const transport = new RecordingsTransport("u", "t", fetchImpl, undefined, undefined, undefined, gate);
+    return { transport, fetchImpl };
+  }
+  const counts = (transport: RecordingsTransport) => ({ requests: at.length, pending: transport.pending(), failed: transport.failedSegments });
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    at = [];
+    start = Date.now();
+  });
+
+  it.each([401, 403, 404])("that answers %i is asked again after 1 minute, then 2, 4, 8, 16, 30 and 30", async (status) => {
+    const { transport } = refusing([status]);
+    // The replay goes on recording: a segment every 10 seconds for 100 minutes.
+    let accepted = 0;
+    while (Date.now() - start < 6_000_000) {
+      accepted += transport.send([segment(accepted)]);
+      await vi.advanceTimersByTimeAsync(10_000);
+    }
+    expect(at).toEqual([0, 60, 180, 420, 900, 1860, 3660, 5460]);
+    // Posted or not, a segment is taken and counted as failed, as one the server refused was before.
+    expect({ accepted, ...counts(transport) }).toEqual({ accepted: 600, requests: 8, pending: 0, failed: 600 });
+  });
+
+  it("drops what is queued behind a refused batch without a request", async () => {
+    let answer!: (response: Response) => void;
+    const fetchImpl = vi.fn((_url: unknown, _init?: RequestInit) => {
+      at.push(0);
+      return new Promise<Response>((resolve) => (answer = resolve));
+    });
+    const transport = new RecordingsTransport("u", "t", fetchImpl, undefined, undefined, undefined, new RefusalGate("u"));
+    for (let i = 0; i < 3; i++) transport.send([segment(i)]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(counts(transport)).toEqual({ requests: 1, pending: 2, failed: 0 });
+    answer(response(401));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(counts(transport)).toEqual({ requests: 1, pending: 0, failed: 3 });
+  });
+
+  it("a 2xx after a pause ends the backoff: the next refusal pauses for one minute again", async () => {
+    const { transport } = refusing([401, 401, 200, 200, 401, 401]);
+    for (let i = 0; i < 27; i++) {
+      transport.send([segment(i)]);
+      await vi.advanceTimersByTimeAsync(10_000);
+    }
+    expect(at).toEqual([0, 60, 180, 190, 200, 260]);
+    expect(transport.failedSegments).toBe(25);
+  });
+
+  it.each([400, 413, 422])("a %i drops that batch only: the next one is sent", async (status) => {
+    const { transport } = refusing([status]);
+    for (let i = 0; i < 3; i++) {
+      transport.send([segment(i)]);
+      await vi.advanceTimersByTimeAsync(10_000);
+    }
+    expect(at).toEqual([0, 10, 20]);
+  });
+
+  it("a probe that gets a 503 is tried again as usual and keeps the backoff where it was", async () => {
+    const { transport } = refusing([401, 503, 401, 200]);
+    transport.send([segment(0)]);
+    await vi.advanceTimersByTimeAsync(60_000);
+    // The probe at 60: a 503 (again after the 5 s the server asks for), then the second refusal: 2 minutes.
+    transport.send([segment(1)]);
+    await vi.advanceTimersByTimeAsync(5_000 + 119_999);
+    transport.send([segment(2)]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(at).toEqual([0, 60, 65]);
+    await vi.advanceTimersByTimeAsync(1);
+    transport.send([segment(3)]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(at).toEqual([0, 60, 65, 185]);
+    expect(counts(transport)).toEqual({ requests: 4, pending: 0, failed: 3 });
+  });
+
+  it("a closing page sends a paused endpoint no keepalive request", async () => {
+    const { transport, fetchImpl } = refusing([401]);
+    transport.send([segment(0)]);
+    await vi.advanceTimersByTimeAsync(10_000);
+    transport.send([segment(1)], { unloading: true });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    // A page that was only hidden drops it as it drops the others.
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(counts(transport)).toEqual({ requests: 1, pending: 0, failed: 2 });
+  });
+
+  it("the refusal of a keepalive request pauses the endpoint as any other", async () => {
+    const { transport, fetchImpl } = refusing([401]);
+    transport.send([segment(0)], { unloading: true });
+    expect(fetchImpl.mock.calls[0]![1]!.keepalive).toBe(true);
+    await vi.advanceTimersByTimeAsync(10_000);
+    // The page was hidden, not closed.
+    transport.send([segment(1)]);
+    await vi.advanceTimersByTimeAsync(49_999);
+    expect(counts(transport)).toEqual({ requests: 1, pending: 0, failed: 2 });
+    await vi.advanceTimersByTimeAsync(1);
+    transport.send([segment(2)]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(at).toEqual([0, 60]);
+  });
+
+  it("pauses on its own: another endpoint's transport goes on sending", async () => {
+    const gates = new RefusalGates();
+    const { transport } = refusing([401], gates.of("u"));
+    const taken = vi.fn(async () => response(200));
+    const other = new RecordingsTransport("other", "t", taken, undefined, undefined, undefined, gates.of("other"));
+    for (let i = 0; i < 3; i++) {
+      transport.send([segment(i)]);
+      other.send([segment(i)]);
+      await vi.advanceTimersByTimeAsync(10_000);
+    }
+    expect({ refused: at.length, taken: taken.mock.calls.length, failed: other.failedSegments }).toEqual({ refused: 1, taken: 3, failed: 0 });
   });
 });

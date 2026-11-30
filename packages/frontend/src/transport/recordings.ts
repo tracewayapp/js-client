@@ -1,3 +1,4 @@
+import type { RefusalGate } from "@tracewayapp/core";
 import { gzipSync, strToU8 } from "fflate";
 import { gzipStream, offThread } from "../replay/off-thread.js";
 import { fetchWithin, GZIP_TIMEOUT_MS, within } from "./otlp-fetch.js";
@@ -41,6 +42,10 @@ const PERMANENT_FAILURES = new Set([400, 401, 403, 404, 413, 422]);
  * Sends replay segments to the dedicated, non-OpenTelemetry recordings
  * endpoint. Failed batches are retried a few times with growing delays and
  * then dropped, so a server that keeps rejecting them cannot grow memory.
+ * After a 401, 403 or 404 (a wrong or revoked token, a wrong address) the
+ * endpoint is paused (`gate`): the batches queued behind the refused one,
+ * and those of the pause, are counted as failed without a request, a
+ * closing page's included. A page with a bad token posted every segment.
  */
 export class RecordingsTransport {
   private queue: Batch[] = [];
@@ -57,6 +62,8 @@ export class RecordingsTransport {
     private readonly onFailure: () => void = () => {},
     /** Gzip off the main thread; null when this browser cannot, and then it is done here. */
     private readonly gzipOffThread: (text: string) => Promise<Uint8Array | null> = (text) => offThread.gzip(text),
+    /** The pause of this endpoint. */
+    private readonly gate?: RefusalGate,
   ) {}
 
   send(
@@ -86,7 +93,8 @@ export class RecordingsTransport {
     }
     while (this.queue.length > MAX_QUEUED_BATCHES)
       this.recordFailure(this.queue.shift()!.segments.length);
-    if (options.unloading) {
+    // To a paused endpoint not even a closing page posts: the queue is dropped, should the page live on.
+    if (options.unloading && !this.gate?.paused()) {
       this.drainKeepalive();
     } else {
       this.schedule(0);
@@ -166,6 +174,7 @@ export class RecordingsTransport {
       budget -= body.byteLength;
       void this.request(body, true)
         .then((response) => {
+          this.gate?.answered(response.status);
           if (!response.ok) this.recordFailure(batch.segments.length);
         })
         .catch(() => this.recordFailure(batch.segments.length));
@@ -175,6 +184,10 @@ export class RecordingsTransport {
 
   /** Returns null when the batch is done (sent or given up), else how long to wait before retrying. */
   private async post(batch: Batch, keepalive: boolean): Promise<number | null> {
+    if (this.gate?.paused()) {
+      this.recordFailure(batch.segments.length);
+      return null;
+    }
     batch.attempts++;
     let response: Response;
     try {
@@ -182,6 +195,7 @@ export class RecordingsTransport {
     } catch {
       return this.retryDelay(batch, null);
     }
+    this.gate?.answered(response.status);
     if (response.ok) return null;
     if (PERMANENT_FAILURES.has(response.status)) {
       this.recordFailure(batch.segments.length);

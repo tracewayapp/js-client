@@ -7,6 +7,7 @@ import {
   type MetricBatch,
   type MetricDims,
   type MetricResource,
+  type RefusalGate,
 } from "@tracewayapp/core";
 import { guarded } from "../guarded.js";
 import { PendingMetrics, type MetricsStorage } from "./metrics-pending.js";
@@ -79,7 +80,7 @@ const ATTRIBUTED_VITALS = ["lcp", "inp", "cls"];
 const USER_KEY = "user";
 const DAY_MS = 86_400_000;
 /** Rejections a second attempt would get too. */
-const PERMANENT_STATUSES = [400, 401, 403, 413, 422];
+const PERMANENT_STATUSES = [400, 401, 403, 404, 413, 422];
 const CUSTOM_NAME = /^[a-z][a-z0-9_.]{0,62}$/;
 const RESERVED_PREFIX = /^(browser|app|traceway|custom)\./;
 const RAGE_CLICKS = 3;
@@ -104,6 +105,8 @@ export interface MetricsRecorderDeps {
   resource: () => Record<string, unknown>;
   /** One attempt. Resolves with the HTTP status, 0 when no answer came. */
   send: (body: string, keepalive: boolean) => Promise<number>;
+  /** The pause of the endpoint `send` posts to, after it refused the token or the address. */
+  gate?: RefusalGate;
   scope: { name: string; version: string };
   /** Where a payload waits for its one retry and the user-day record lives. Without it neither exists. */
   storage?: MetricsStorage;
@@ -229,6 +232,10 @@ function numberAttr(
  * An upload gets one more attempt: a payload that failed, or whose page went away before the answer, waits in
  * device storage and is resent once, on the next page load or after the next upload that works. The server drops
  * a resend it already has by its batch id.
+ *
+ * After a 401, 403 or 404 (a wrong or revoked token, a wrong address) the endpoint is paused (`gate`): what a flush
+ * collected is dropped without a request and without being stored, on a hidden page too, and the payloads that
+ * wait in storage stay there. A page with a bad token uploaded with every flush.
  */
 export class MetricsRecorder implements PerformanceSink {
   private readonly aggregator = new MetricAggregator();
@@ -800,7 +807,12 @@ export class MetricsRecorder implements PerformanceSink {
 
   private upload(final: boolean): void {
     const batch = this.aggregator.drain();
-    if (!batch || !this.deps.control.metrics() || !(this.batchRate > 0))
+    if (
+      !batch ||
+      !this.deps.control.metrics() ||
+      !(this.batchRate > 0) ||
+      this.deps.gate?.paused()
+    )
       return;
     this.sendBatch(batch, final);
   }
@@ -879,7 +891,13 @@ export class MetricsRecorder implements PerformanceSink {
 
   private send(body: string, keepalive: boolean): Promise<number> {
     try {
-      return this.deps.send(body, keepalive).catch(() => 0);
+      return this.deps.send(body, keepalive).then(
+        (status) => {
+          this.deps.gate?.answered(status);
+          return status;
+        },
+        () => 0,
+      );
     } catch {
       return Promise.resolve(0);
     }
@@ -887,7 +905,12 @@ export class MetricsRecorder implements PerformanceSink {
 
   /** The one retry of each waiting payload. It is forgotten before it is sent, whatever the answer will be. */
   private resend(): void {
-    if (!this.pending || !this.deps.control.metrics()) return;
+    if (
+      !this.pending ||
+      !this.deps.control.metrics() ||
+      this.deps.gate?.paused()
+    )
+      return;
     for (const entry of this.pending.take(this.inFlight)) {
       const attributes = entry.p?.resourceMetrics?.[0]?.resource?.attributes;
       if (!Array.isArray(attributes)) continue;

@@ -231,7 +231,7 @@ both pages are counted.
 | `version` | none | `service.version`; rules can target releases with it |
 | `environment` | none | `deployment.environment.name` |
 | `attributes` | `{}` | Initial global attributes, see `setAttribute` |
-| `debug` | `false` | Logs with the page's own `console.warn`, so Traceway never records the lines: the start (`Traceway: started (…/api/otel/v1/logs), session …`), remote config applied, rejected or unavailable, every dropped exception or message and why (`ignoreErrors`, `beforeCapture`, `errorLimits`, the session upload budget `collectionLimits`), a repeated `init()`, the Vue plugin's caught errors, and SDK failures it contained |
+| `debug` | `false` | Logs with the page's own `console.warn`, so Traceway never records the lines: the start (`Traceway: started (…/api/otel/v1/logs), session …`), remote config applied, rejected or unavailable, an endpoint that refuses the token or the address (uploads to it pause), every dropped exception or message and why (`ignoreErrors`, `beforeCapture`, `errorLimits`, the session upload budget `collectionLimits`), a repeated `init()`, the Vue plugin's caught errors, and SDK failures it contained |
 | `ignoreErrors` | `DEFAULT_IGNORE_PATTERNS` | `string \| RegExp` patterns matched against `Type: message`; matching exceptions and messages are dropped |
 | `beforeCapture` | none | `({ error, type, message, isMessage, stack, attributes }) => boolean` (`TracewayCapturedError`); return `false` to drop. `error` is what was thrown or passed to `captureException`, undefined for a message; `isMessage` is true for `captureMessage` |
 | `errorLimits` | `{ maxPerMinute: 60, duplicateWindowMs: 1000 }` | Per-client rolling error limit and duplicate suppression |
@@ -744,6 +744,13 @@ batch under 1 KB, one sent while the page is hidden or closing, and everything s
 (`telemetry`) go uncompressed. A batch the server refuses (a 4xx other than 408 and 429) is dropped; one that fails
 otherwise is retried and then kept for the next page. No upload waits without end: a request for logs, spans or
 metrics that is not answered within 10 seconds, and a replay upload not answered within 30, counts as failed.
+
+A server that refuses the token or the address (a 401, 403 or 404) is not asked again with every batch: the endpoint
+that refused (logs, traces, metrics and replay each on their own) gets no request for 1 minute, then one upload is
+tried; each further refusal doubles the pause, up to 30 minutes, and the first upload the server takes ends it. What
+the SDK would have sent during a pause is dropped, a closing page's uploads included; what already waits in
+IndexedDB or `localStorage` is not sent during a pause and not deleted by it. The pause is the page's: the next page
+load asks again. With `debug: true` the refusal is logged once.
 
 Buffered telemetry shares one byte/age budget across pages. IndexedDB stores it per session, with a bounded
 sessionStorage navigation checkpoint because unload-time asynchronous writes can be abandoned. Replay segments

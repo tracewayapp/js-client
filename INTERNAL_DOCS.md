@@ -161,7 +161,7 @@ events only when a rule, trigger or capture asks.
 - Upload: one `fetch` to `/api/otel/v1/metrics` per flush, `keepalive` when the page is hidden or unloading, never
   through the outbox. One bounded retry (`otel/metrics-pending.ts`, localStorage key
   `traceway:metrics:pending:<token>`, 3 payloads, 64 KB, 24 h, oldest dropped first): a hidden-page payload is stored
-  before it is sent and removed when the answer is a 2xx or a permanent 4xx (400, 401, 403, 413, 422), since a page
+  before it is sent and removed when the answer is a 2xx or a permanent 4xx (400, 401, 403, 404, 413, 422), since a page
   that dies never sees the answer; any other payload is stored only after a known failure (no answer, 429, 5xx).
   Stored payloads are resent once, at `start()` and after an interval flush that worked, with `traceway.retry: true`
   and a new `traceway.sent_at` (data point times unchanged), and are removed before the resend whatever its result.
@@ -318,6 +318,19 @@ reopened when the browser closes it (`onclose`, `onversionchange`, one retry).
 Locks serialize drains between tabs. Pruning on drain retains at most 200 batches and 8 MiB of them (the newest), at
 most 24 hours old, below 8 attempts. A batch the server refused (a 4xx other than 408 and 429, `OtlpRefused`) never
 enters it.
+
+A 401, 403 or 404 pauses the endpoint that answered it (`RefusalGate` of `@tracewayapp/core`; the client keeps one
+per URL in `gates`, so the exporter's transport and the outbox share the pause of the endpoint both post to): 1
+minute, doubling with each further refusal in a row up to 30 minutes; a 2xx ends the doubling, and any other answer
+or none changes nothing. A refusal that arrives during a pause answers a request sent before it and does not
+lengthen it. During a pause `OtlpFetchTransport` gives a batch back as `OtlpRefused` without a request, so it never
+enters the outbox; `sendOtlpJson` answers `paused`, on which the outbox leaves the batch as it is (no attempt
+counted), goes on with the batches of other endpoints and looks again after 5 minutes, and a batch flushed from the
+buffer is dropped; the metrics recorder drops what a flush collected without storing it and leaves its stored
+payloads where they are; `RecordingsTransport` counts the batches queued behind the refused one, and each later
+one, as failed. None of them makes a keepalive request to a paused endpoint. The batch the server refused is
+dropped as before, also when it came from the outbox. The pauses are in memory: a new page starts without one. With
+`debug` the refusal is logged once per endpoint and status.
 
 The OTLP exporters send through `OtlpFetchTransport` (`transport/otlp-fetch.ts`), which takes the place of the
 exporters' own transport (`sending()` in `client.ts` swaps it behind the exporter's private delegate, and a unit

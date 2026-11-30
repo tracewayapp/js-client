@@ -218,6 +218,16 @@ Uploads:
   transport of its own for this, with the keepalive rules, timeout and retries of the one it replaces.
 - A batch the server refuses (a 4xx other than 408 and 429) is sent once. It used to be kept and sent a second time
   by the outbox, for every batch while a token was revoked.
+- A server that refuses the token or the address (a 401, 403 or 404) is not asked again with every batch. The
+  endpoint that refused (logs, traces, metrics and replay each on their own) gets no request for one minute, then
+  one upload is tried; each further refusal doubles the pause, up to 30 minutes, and the first upload the server
+  takes ends it. What would have been sent during a pause is dropped as a refused batch is, a closing page's
+  keepalive requests included; what waits in IndexedDB or `localStorage` is not sent during a pause and not deleted
+  by it. A page with a wrong or revoked token used to post every batch of logs and spans, every metrics flush and
+  every replay segment and have it refused, for as long as it stayed open, and the outbox posted and deleted each
+  batch it held; a metrics upload answered with a 404 also sent the payloads that waited for their one retry, and
+  forgot them. A 400, 413 or 422 still drops that batch only. With `debug: true` the refusal is logged once. The
+  pause is kept in memory: the next page load asks again.
 - `setAttribute` and `setAttributes` with the value an attribute already has send nothing. Every call used to send
   a session record of about 3 KB and ask for the remote config two seconds later, so a call in a render path did so
   on every render.
@@ -388,6 +398,8 @@ Fixes:
   `baseUrl` next to `token` and `apiUrl`; `normalizeBaseUrl`, `DEFAULT_BASE_URL` and `startOptions` are new.
   `resolveEndpoints()` defaults to Traceway Cloud.
 - `guarded`, `debugLog` and `setupWarning`: the one guard of the browser SDK and its two kinds of log line.
+- `RefusalGate` and `RefusalGates`: the pause of an endpoint whose server refused the token or the address (401,
+  403, 404), one gate per endpoint URL: 1 minute, doubling with each refusal in a row up to 30, ended by a 2xx.
 
 ### Source map upload (`@tracewayapp/sourcemap-upload`)
 
