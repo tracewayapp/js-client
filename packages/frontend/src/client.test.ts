@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { unitHash } from "@tracewayapp/core";
 import type { ReadableLogRecord } from "@opentelemetry/sdk-logs";
 import { InMemoryLogRecordExporter } from "@opentelemetry/sdk-logs";
@@ -57,6 +57,13 @@ function events(
 function apiLogs(records: ReadableLogRecord[]): ReadableLogRecord[] {
   return records.filter((r) => r.attributes["log.source"] === "api");
 }
+
+// No test here reaches the network: the client's own uploads (metrics, to a host that does not exist) would wait
+// for a name lookup, and where that takes seconds to fail a flush outlasts the test. They fail at once instead, as
+// an unreachable server makes them; a test that needs an answer spies on fetch itself.
+beforeEach(() => {
+  vi.spyOn(globalThis, "fetch").mockRejectedValue(new TypeError("fetch failed"));
+});
 
 afterEach(async () => {
   await client?.shutdown();

@@ -90,6 +90,9 @@ beforeEach(() => {
   supported = ["long-animation-frame", "longtask"];
   observers.clear();
   vi.stubGlobal("PerformanceObserver", FakePerformanceObserver);
+  // The client's own uploads fail at once, as an unreachable server makes them: a real request to a host that
+  // does not exist waits for a name lookup, and where that takes seconds a flush outlasts the test.
+  vi.spyOn(globalThis, "fetch").mockRejectedValue(new TypeError("fetch failed"));
   history.replaceState(null, "", "/");
 });
 
