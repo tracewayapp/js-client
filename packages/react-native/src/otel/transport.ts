@@ -13,7 +13,13 @@ const RETRY_DELAYS_MS = [5_000, 30_000, 120_000];
 /** The wait after an attempt that got no answer: it doubles with each one in a row, up to five minutes. */
 const UNANSWERED_DELAY_MS = 5_000;
 const UNANSWERED_DELAY_MAX_MS = 300_000;
-const PERMANENT_FAILURES = new Set([400, 401, 403, 404, 413, 422]);
+/** The server refuses this one request for good: it is dropped, and the next is sent. */
+const PERMANENT_FAILURES = new Set([400, 413, 422]);
+/** The server refuses the token or the address, and with it every request: the sender pauses. */
+const REFUSALS = new Set([401, 403, 404]);
+/** The pause after a refusal: it doubles with each one in a row, up to half an hour. */
+const REFUSED_PAUSE_MS = 60_000;
+const REFUSED_PAUSE_MAX_MS = 30 * 60_000;
 /** Requests kept while the server cannot be reached: the oldest go first. */
 const MAX_QUEUED_REQUESTS = 50;
 const MAX_QUEUED_CHARS = 4 * 1024 * 1024;
@@ -47,7 +53,11 @@ interface Pending {
  * within 30 seconds) is kept and tried again after 5 seconds, then 10, 20 and so on up to every 5 minutes, until
  * the server answers: a phone is offline for longer than any fixed number of retries. A request the server
  * answered with 429 or 5xx is sent again after 5, 30 and 120 seconds, then dropped, so that one request the server
- * keeps failing on does not hold the others back for good; a request it refused for good is dropped at once. The
+ * keeps failing on does not hold the others back for good; a request it refused for good (400, 413, 422) is
+ * dropped at once. After a 401, 403 or 404 (a wrong or revoked token, a wrong address) the sender pauses: what is
+ * queued is dropped, and so is everything handed to it for a minute, without a request. The request after the
+ * pause shows whether the server takes them again; each further refusal doubles the pause, up to 30 minutes, and
+ * a 2xx ends it. An app with a bad token asked the server again with every batch, for as long as it ran. The
  * queue is in memory and bounded (50 requests, 4 MiB, the oldest go first): what is in it when the app is killed
  * is lost.
  */
@@ -62,6 +72,10 @@ export class OtlpHttpSender {
   private early = false;
   /** Attempts in a row that got no answer; any answer of the server sets it back to none. */
   private unanswered = 0;
+  /** Refusals (401, 403, 404) in a row; a 2xx sets it back to none. */
+  private refusals = 0;
+  /** Until when nothing is sent after a refusal. */
+  private pausedUntil = 0;
   private stopped = false;
   /** Requests given up on, for `traceway.collection.health`. */
   dropped = 0;
@@ -77,10 +91,17 @@ export class OtlpHttpSender {
 
   /**
    * Queues `body`; the promise settles when it was sent or handed to the retry queue. With `again`, an attempt
-   * after the first posts what it returns instead.
+   * after the first posts what it returns instead. `false`: the body was not taken (the sender is stopped, or
+   * paused after a refusal).
    */
   send(body: string, again?: () => string): Promise<boolean> {
     if (this.stopped || !body) return Promise.resolve(false);
+    const pause = this.pausedUntil - Date.now();
+    // A pause longer than the longest there is means the device's clock was set back: it is over.
+    if (pause > 0 && pause <= REFUSED_PAUSE_MAX_MS) {
+      this.dropped++;
+      return Promise.resolve(false);
+    }
     this.queue.push({ body, attempts: 0, again });
     this.queuedChars += body.length;
     while (
@@ -140,6 +161,16 @@ export class OtlpHttpSender {
       next.tried = true;
       if (this.stopped) return;
       if (outcome !== "unanswered") this.unanswered = 0;
+      if (outcome === "refused") {
+        // Whatever is queued would be refused as well: it goes with this one, and nothing is sent for the pause.
+        this.dropped += this.queue.length;
+        this.queue = [];
+        this.queuedChars = 0;
+        this.pausedUntil =
+          Date.now() + Math.min(REFUSED_PAUSE_MS * 2 ** this.refusals++, REFUSED_PAUSE_MAX_MS);
+        return;
+      }
+      if (outcome === "sent") this.refusals = 0;
       if (outcome === "retry" || outcome === "unanswered") {
         const delay = early
           ? Math.max(0, this.retryAt - Date.now())
@@ -170,7 +201,9 @@ export class OtlpHttpSender {
     this.queuedChars -= entry.body.length;
   }
 
-  private async post(body: string): Promise<"sent" | "retry" | "unanswered" | "drop"> {
+  private async post(
+    body: string,
+  ): Promise<"sent" | "retry" | "unanswered" | "drop" | "refused"> {
     try {
       const headers: Record<string, string> = {
         ...this.headers(),
@@ -189,6 +222,14 @@ export class OtlpHttpSender {
       }
       const response = await this.answered(headers, payload);
       if (response.ok) return "sent";
+      if (REFUSALS.has(response.status)) {
+        debugLog(
+          `${this.url} answered ${response.status}: the token or the address is refused. Uploads to it pause, for a minute at first and up to 30 minutes while it keeps refusing`,
+          undefined,
+          true,
+        );
+        return "refused";
+      }
       if (PERMANENT_FAILURES.has(response.status)) {
         debugLog(`${this.url} answered ${response.status}; the batch is dropped`, undefined, true);
         return "drop";

@@ -337,6 +337,11 @@ Fixes:
   answers or the queue's bounds (50 requests, 4 MiB, the oldest first) push it out. It used to be dropped after
   three retries, 155 seconds without a connection: a report from a phone in a tunnel was lost. An upload the server
   answered with a 429 or 5xx is still retried after 5, 30 and 120 seconds and then dropped.
+- **A refused token**: after a 401, 403 or 404 the sender of that signal pauses: what it has queued is dropped,
+  and for one minute it takes nothing and makes no request. The request after the pause shows whether the server
+  takes them again; each further refusal doubles the pause, up to 30 minutes, and a 2xx ends it. An app with a
+  wrong or revoked token used to post every batch and have it refused, for as long as it ran. A 400, 413 or 422
+  still drops that batch only. With `debug: true` the refusal is logged once.
 - A trigger whose `emit` action emits the event the trigger itself matches stops after four rounds, as in the
   browser. It recursed until the stack overflowed: one tracked event became several hundred records, each with a
   write to native storage.
