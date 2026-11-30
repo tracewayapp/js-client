@@ -241,6 +241,39 @@ Fixes:
 - `init()` after the page has loaded (a lazily loaded chunk, late hydration) records the landing page's navigation
   and its load timing, which feeds the page load metrics. Both were reported to a logger that was not the SDK's
   yet, and lost.
+- Replay masking: a field the page rendered with a value (`<input value="…">`, `<textarea>text</textarea>`) and that
+  is empty when a snapshot is taken (the user cleared it, or script did) was recorded with the rendered value in
+  clear, with `maskAllInputs` on, and a password field always. rrweb writes `*` only for a field that holds
+  something. An empty masked field is now recorded empty, in snapshots and in fields added later.
+- `shutdown()` followed by `init()` without awaiting it no longer leaves the new client without replay. The old
+  client stopped rrweb only after its last flush, which switched off the recorder the new client had started in the
+  meantime: no segment rotated and no clip could be taken until the page was reloaded. rrweb is now stopped before
+  `shutdown()` first waits.
+- A script in `<head>` (the CDN build, or any script that runs while the document is still loading): rrweb starts
+  recording at the window's `load` event and throws when asked for a snapshot before it. Remote settings that
+  switched the replay to streaming before `load` were then never applied, and the page was not streamed until a
+  reload; an exception before `load` kept `traceway.replay.status: "requested"` and its trigger's event was not
+  recorded; a dashboard capture with replay pending at start became an unhandled promise rejection, which the SDK
+  reported as an error of the page. The SDK now leaves the first snapshot to rrweb in that window.
+- An upload that is never answered (a stalled connection, a proxy that holds the request) no longer stops its
+  sender for the life of the tab. A replay upload is given up after 30 seconds and retried by the usual rules;
+  before, no later segment was uploaded. A metrics upload and a stored batch (the outbox, which also held its
+  cross-tab lock) are given up after 10 seconds, as the OTLP exporters already were. `flush()` and `shutdown()`
+  waited on all three and never resolved. A replay body that `CompressionStream` does not finish within 5 seconds
+  is compressed in JavaScript. Requests of a closing page (keepalive) are unchanged.
+- An exception's replay clip is no longer uploaded without a full snapshot. Streaming, after the tab was hidden
+  (its segment leaves at once), and in either mode after the session ended for inactivity, the events recorded
+  since have no snapshot: the issue showed "This replay cannot be played", while the exception said a replay was
+  uploaded. Nothing is uploaded then, and the exception carries `traceway.replay.status: "buffer_unavailable"`.
+- A hidden tab that the browser discards (no `pagehide`) continues its session when it is loaded again. The
+  segment a streaming replay uploads when the tab is hidden, and a segment that fills up there, stored the session
+  as open again, so the reload started a second session for the same visit.
+- An uncaught value that is neither an Error nor a string (`Promise.reject({ code: "E_PAYMENT" })`, `throw 42`)
+  is reported with the description `captureException` gives it (type `Error`, the value as bounded JSON). It was
+  an exception without type, message or stack: all of them made one issue named "unknown exception", and a second
+  one within a second was suppressed as a repeat of the first.
+- `init()` that fails for the same reason again (no token: a provider that mounts again, a call in a render path)
+  warns once, not on every call; also in `@tracewayapp/react-native`.
 
 ### React Native (`@tracewayapp/react-native`): OpenTelemetry from JavaScript, session replay from the native SDKs
 
@@ -294,6 +327,29 @@ Fixes:
   the SDK's OpenTelemetry jars and React Native's `jspecify` both carry. An app without Expo sets both by hand.
 - **Requirements**: React Native 0.76 or later; the app has to be rebuilt (`pod install`; a development build for
   Expo). Remote collection settings need a Traceway server that serves them to React Native projects.
+- **Uploads**: a request that is not answered within 30 seconds counts as failed and is retried like any other
+  (after 5, 30 and 120 seconds). A connection that died without a reset used to leave the request pending for
+  good: nothing more was sent until the app restarted, and `flush()` and `shutdown()` never resolved. A flush (the
+  app going to the background or coming back, `flush()`) that tries a waiting batch before its retry is due no
+  longer uses up one of its retries: a few switches without a connection used to drop a report within seconds.
+- A trigger whose `emit` action emits the event the trigger itself matches stops after four rounds, as in the
+  browser. It recursed until the stack overflowed: one tracked event became several hundred records, each with a
+  write to native storage.
+- `shutdown()` followed by `init()` without awaiting it (a logout, a consent change) no longer leaves the app
+  without replay until it restarts: the old client stopped the native recorder after its last flush, by which time
+  it was the one the new client had started. The recorder is now stopped before `shutdown()` first waits; the
+  native SDK sends what it holds, or keeps it for the next start.
+- A metrics payload that is sent again (after a failed upload) states the time of that attempt in
+  `traceway.sent_at` and carries `traceway.retry`, as the browser's does. It went up unchanged: the server took
+  the wait as an error of the device's clock and misdated the samples by it, and counted a payload twice when the
+  first upload had arrived and only its answer was lost.
+- The limits of the browser SDK apply: one attribute value (an exception's message or stack) keeps at most 65,536
+  characters, the text of `captureMessage()` and `log()` 16,384, and `captureException` of a value that is not an
+  Error writes it as bounded JSON without running its `toJSON` or getters. A 2 MB response passed as the error was
+  serialized on the JavaScript thread, queued and uploaded whole.
+- A new session's `session.start`, and an exception right after it, no longer carry the `traceway.collection.*`
+  counters of the session before (its telemetry, and the recorder's counters as last read): a fresh session could
+  say that data was dropped.
 - `@tracewayapp/opamp`: the wire codec no longer needs `TextEncoder`/`TextDecoder` (Hermes got `TextDecoder` late);
   `utf8Encode` and `utf8Decode` are exported.
 

@@ -111,6 +111,9 @@ export class NativeReplayController {
   setSession(sessionId: string | null): void {
     if (this.sessionId === sessionId) return;
     this.sessionId = sessionId;
+    // The recorder counts per session: what was last read is the session before's, and is read again.
+    this.lastStats = {};
+    this.lastStatsAt = 0;
     if (this.started) this.push(() => this.native!.replaySetSession(sessionId));
   }
 
@@ -150,11 +153,14 @@ export class NativeReplayController {
   refreshStats(): Promise<Record<string, number>> {
     if (!this.started) return Promise.resolve(this.lastStats);
     this.lastStatsAt = Date.now();
+    const session = this.sessionId;
     return settled<Record<string, number> | null>(
       () => this.native!.replayStats(),
       null,
     ).then((stats) => {
-      if (!stats || typeof stats !== "object") return this.lastStats;
+      // An answer that arrives after the session changed counts the one before.
+      if (!stats || typeof stats !== "object" || session !== this.sessionId)
+        return this.lastStats;
       const numbers: Record<string, number> = {};
       for (const [key, value] of Object.entries(stats))
         if (typeof value === "number" && Number.isFinite(value))

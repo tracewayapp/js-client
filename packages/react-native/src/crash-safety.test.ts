@@ -90,6 +90,59 @@ describe("crash safety", () => {
     expect(String(warn.mock.calls[0]![0])).toContain("init() failed and the SDK is off");
   });
 
+  it("init() without a token, called again and again, warns once (js-o10)", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    // <TracewayProvider> calls init() every time it mounts.
+    for (let i = 0; i < 3; i++) traceway.init({} as never);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(traceway.getInstanceId()).toBeNull();
+    // Another mistake is another warning.
+    traceway.init({ token: "t", baseUrl: "ftp://x" } as never);
+    traceway.init({ token: "t", baseUrl: "ftp://x" } as never);
+    expect(warn).toHaveBeenCalledTimes(2);
+  });
+
+  it("an exception, a message and a log line are bounded, and a thrown value's code is not run (js-n8)", async () => {
+    installFakeNative();
+    const logs = new InMemoryLogRecordExporter();
+    init({ logExporter: logs, collection: { signals: { console: { mode: "stream" } } } });
+    let ran = 0;
+    // A 2 MB API response passed as the error, and an Error whose message embeds one.
+    traceway.captureException({
+      rows: "x".repeat(2_000_000),
+      get secret() {
+        ran++;
+        return 1;
+      },
+      toJSON() {
+        ran++;
+        return "x".repeat(2_000_000);
+      },
+    });
+    traceway.captureException(new Error("y".repeat(2_000_000)));
+    traceway.captureMessage("z".repeat(2_000_000));
+    traceway.log("w".repeat(2_000_000), "error");
+    await traceway.flush();
+    const records = logs.getFinishedLogRecords();
+    const [value, error] = records.filter((r) => r.eventName === "exception");
+    const body = (start: string) => String(records.find((r) => String(r.body).startsWith(start))?.body).length;
+    expect({
+      ran,
+      valueMessage: String(value!.attributes["exception.message"]).length,
+      errorMessage: String(error!.attributes["exception.message"]).length,
+      errorStack: String(error!.attributes["exception.stacktrace"]).length,
+      message: body("zzz"),
+      log: body("www"),
+    }).toEqual({
+      ran: 0,
+      valueMessage: 16_384,
+      errorMessage: 65_536,
+      errorStack: 65_536,
+      message: 16_384,
+      log: 16_384,
+    });
+  });
+
   it("a second init() is ignored until shutdown()", async () => {
     installFakeNative();
     init();

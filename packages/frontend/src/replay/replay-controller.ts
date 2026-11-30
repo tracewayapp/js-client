@@ -151,7 +151,11 @@ export class ReplayController {
         segment.segmentIndex = this.currentIndex;
       }
       if (exceptionId) segment.exceptionId = exceptionId;
-      if (segment.sessionId || segment.exceptionId) out.push(segment);
+      // An exception's clip is played on its own. After the segment left with the hidden tab, or the session
+      // ended, what was recorded since has no full snapshot to play it on: it is not sent, and the exception's
+      // replay status says that no clip could be made.
+      if (segment.sessionId || (exceptionId && partial.events.some((event) => event.type === 2)))
+        out.push(segment);
     }
     if (out.length > 0)
       this.lastFlushSegments = this.transport.send(out, {

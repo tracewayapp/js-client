@@ -127,6 +127,18 @@ const FLUSH_QUEUE_SIZE = 16_384;
 /** A session may upload this much telemetry; replay has the native recorder's own budget. */
 const MAX_SESSION_BYTES = 50 * 1024 * 1024;
 const MAX_SESSION_EVENTS = 10_000;
+/** Marker events an `emit` action may set off through other triggers, one inside the other. */
+const MAX_EMIT_DEPTH = 4;
+/** Characters of a message or log line (`captureMessage`, `log`), as of a console line. */
+const MAX_BODY_CHARS = 16_384;
+/** Characters of one attribute value: an exception's message or stack, action data, an address. */
+const MAX_ATTRIBUTE_CHARS = 65_536;
+
+function cut(text: string): string {
+  return typeof text === "string" && text.length > MAX_BODY_CHARS
+    ? text.slice(0, MAX_BODY_CHARS)
+    : text;
+}
 
 export const DEFAULT_IGNORE_PATTERNS: Array<string | RegExp> = [
   "Network request failed",
@@ -321,6 +333,7 @@ export class TracewayReactNativeClient {
   private thrown: unknown;
   /** The JavaScript error being recorded ends the process: its replay clip is stored before it does. */
   private fatal = false;
+  private emitDepth = 0;
   private sessionBytes = 0;
   private sessionEvents = 0;
   private sessionDropped = 0;
@@ -469,7 +482,7 @@ export class TracewayReactNativeClient {
       control: this.control,
       sessionId: () => this.sessions.currentId(),
       resource: () => this.resourceAttributes,
-      send: (body) => this.metricsSender.send(body),
+      send: (body, again) => this.metricsSender.send(body, again),
       scope: { name: SCOPE_NAME, version: SDK_VERSION },
       dimensions: options.metricDimensions,
       // Users are counted once a day, which only a store that outlives the run can know.
@@ -541,6 +554,7 @@ export class TracewayReactNativeClient {
     // Providers of the SDK's own: an app that runs its own OpenTelemetry keeps its globals.
     this.loggerProvider = new LoggerProvider({
       resource,
+      logRecordLimits: { attributeValueLengthLimit: MAX_ATTRIBUTE_CHARS },
       processors: [new ControlLogProcessor(() => this.router, this.logSink)],
     });
     this.tracerProvider = new TracerProvider({
@@ -661,16 +675,8 @@ export class TracewayReactNativeClient {
     let err: Error;
     if (error instanceof Error) err = error;
     else {
-      let message: string;
-      try {
-        message =
-          typeof error === "string"
-            ? error
-            : (JSON.stringify(error) ?? String(error));
-      } catch {
-        message = "Non-Error exception (unserializable thrown value)";
-      }
-      err = new Error(message);
+      // Written without running the value's code (`toJSON`, getters), and bounded.
+      err = new Error(cut(typeof error === "string" ? error : safeJson(error)));
     }
     this.thrown = error;
     this.logger?.emit({
@@ -691,7 +697,7 @@ export class TracewayReactNativeClient {
       eventName: EVENT_MESSAGE,
       severityNumber: SeverityNumber.INFO,
       severityText: "INFO",
-      body: message,
+      body: cut(message),
       attributes: { ...attributes },
     });
   }
@@ -706,7 +712,7 @@ export class TracewayReactNativeClient {
     this.logger?.emit({
       severityNumber: severityNumberOf(severity),
       severityText: severity.toUpperCase(),
-      body: message,
+      body: cut(message),
       attributes: {
         ...this.globalAttributes,
         ...attributes,
@@ -892,9 +898,12 @@ export class TracewayReactNativeClient {
       if (session) this.emitSessionEvent(EVENT_SESSION_UPDATE, session);
     });
     guarded("shutdown", () => this.sessions.stop());
+    // Before anything is awaited: the process has one native recorder. Stopped after the flush, it would be the
+    // one a client started in the meantime (`shutdown(); init()`) has taken over, which then records nothing.
+    // The native side sends what the recorder holds, or keeps it for the next start, by itself.
+    guarded("shutdown", () => this.replay.stop());
     await this.flush().catch(() => undefined);
     guarded("shutdown", () => this.metrics.stop());
-    guarded("shutdown", () => this.replay.stop());
     await Promise.all([
       this.loggerProvider?.shutdown().catch(() => undefined),
       this.tracerProvider?.shutdown().catch(() => undefined),
@@ -922,11 +931,7 @@ export class TracewayReactNativeClient {
       ["errors", "control"].includes(classifyLog(item.record.eventName))
     )
       return true;
-    const session = this.sessions.currentId();
-    if (session !== this.budgetSession) {
-      this.budgetSession = session;
-      this.sessionBytes = this.sessionEvents = this.sessionDropped = 0;
-    }
+    this.budgetOf(this.sessions.currentId());
     const bytes = utf8Length(
       item.kind === "stored" ? item.batch.body : recordJson(item),
     );
@@ -942,6 +947,13 @@ export class TracewayReactNativeClient {
     this.sessionBytes += bytes;
     this.sessionEvents++;
     return true;
+  }
+
+  /** The upload budget counts one session: another session starts at zero. */
+  private budgetOf(session: string | null): void {
+    if (session === this.budgetSession) return;
+    this.budgetSession = session;
+    this.sessionBytes = this.sessionEvents = this.sessionDropped = 0;
   }
 
   /** What the session uploaded: its telemetry, counted here, plus the replay the native recorder counted. */
@@ -1539,11 +1551,18 @@ export class TracewayReactNativeClient {
         this.streamFor([], true, now + action.durationSeconds * 1000);
         return;
       case "emit":
-        this.logger?.emit({
-          eventName: action.eventName,
-          severityNumber: SeverityNumber.INFO,
-          attributes: { ...action.attributes },
-        });
+        // The marker event may fire a trigger itself, even the one that emitted it: a few rounds, not without end.
+        if (this.emitDepth >= MAX_EMIT_DEPTH) return;
+        this.emitDepth++;
+        try {
+          this.logger?.emit({
+            eventName: action.eventName,
+            severityNumber: SeverityNumber.INFO,
+            attributes: { ...action.attributes },
+          });
+        } finally {
+          this.emitDepth--;
+        }
         return;
       case "capture":
         this.startLocalCapture(action, exceptionId, triggerId ?? "local");
@@ -1689,6 +1708,9 @@ export class TracewayReactNativeClient {
   }
 
   private onSessionStart(session: SessionInfo, resumed: boolean): void {
+    // First: the session's own start event and an error right after it state the budget, and neither is counted
+    // against it, so nothing else would have reset the session before's numbers yet.
+    this.budgetOf(session.id);
     this.healthDelayMs = HEALTH_DELAY_MS;
     this.healthReported = false;
     this.triggers.resetSession();

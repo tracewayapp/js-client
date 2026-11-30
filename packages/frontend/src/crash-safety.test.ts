@@ -155,6 +155,18 @@ describe("init() never throws (JS-1)", () => {
     },
   );
 
+  it("init() without a token, called again and again, warns once (js-o10)", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    // A provider that mounts again, a call in a render path: the same mistake every time.
+    for (let i = 0; i < 3; i++) init({} as any);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(getClient()).toBeNull();
+    // Another mistake is another warning.
+    init({ token: "tok", baseUrl: "ftp://host" } as any);
+    init({ token: "tok", baseUrl: "ftp://host" } as any);
+    expect(warn).toHaveBeenCalledTimes(2);
+  });
+
   it("accepts null options and options it cannot use", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     // The deprecated connection-string form, whose second argument may be anything.
@@ -301,6 +313,33 @@ describe("the public API before init(), after shutdown(), twice and with garbage
     await expect(Promise.all(calls)).resolves.toBeDefined();
     captureException(new Error("after the interleaving"));
     expect(exceptions(await exported())).toEqual(["after the interleaving"]);
+  });
+
+  it("shutdown() not awaited, then init(): the old client does not switch the new client's recorder off (js-r4)", async () => {
+    // The real rrweb: its `recording` flag belongs to the module, not to one `record()` call.
+    document.body.innerHTML = "<p>before</p>";
+    init({ ...CS, ...options({ sessionRecording: true }) });
+    const first = getClient() as any;
+    await vi.waitFor(() => expect(first.replay.recorder.isRecording()).toBe(true));
+    // The old client's last flush waits on the network while the app starts the next client.
+    let sent!: () => void;
+    first.flush = () => new Promise<void>((resolve) => { sent = resolve; });
+    const stopped = shutdown();
+    init({ ...CS, ...options({ sessionRecording: true }) });
+    const second = getClient() as any;
+    expect(second).not.toBe(first);
+    await vi.waitFor(() => expect(second.replay.recorder.isRecording()).toBe(true));
+    sent();
+    await stopped;
+
+    const recorder = second.replay.recorder as SessionRecorder;
+    // What every segment rotation, exception clip and return to a visible tab does.
+    expect(() => recorder.startFresh()).not.toThrow();
+    expect(recorder.getClipEvents().slice(0, 2).map((event) => event.type)).toEqual([4, 2]);
+    document.querySelector("p")!.textContent = "after the old client stopped";
+    await vi.waitFor(() =>
+      expect(JSON.stringify(recorder.getClipEvents())).toContain("after the old client stopped"));
+    document.body.replaceChildren();
   });
 
   it("throws nothing for arguments it cannot use, and keeps working", async () => {
@@ -984,6 +1023,39 @@ describe("the page's own crashes still reach the page (§13.3)", () => {
     removeEventListener("unhandledrejection", listener);
     expect(listener).toHaveBeenCalledWith(event);
     expect(event.defaultPrevented).toBe(false);
+  });
+});
+
+describe("an uncaught value that is not an Error or a string (js-o7)", () => {
+  const uncaught = (value: unknown, rejection: boolean) =>
+    window.dispatchEvent(
+      rejection
+        ? Object.assign(new Event("unhandledrejection", { cancelable: true }), { reason: value })
+        : new ErrorEvent("error", { error: value, message: "Uncaught", cancelable: true }),
+    );
+
+  it("is reported with the description captureException gives it, not as an empty exception", async () => {
+    init({ ...CS, ...options() });
+    let ran = 0;
+    uncaught({ code: "E_PAYMENT", get secret() { return ran++; }, toJSON: () => ran++ }, true);
+    uncaught(42, false);
+    captureException({ code: "E_PAYMENT" });
+    // Errors, strings and objects that describe themselves stay as the instrumentation records them.
+    uncaught(new TypeError("x is undefined"), true);
+    uncaught("plain text", true);
+    uncaught({ name: "ApiError", message: "status 500" }, true);
+    const described = (await exported())
+      .filter((r) => r.eventName === "exception")
+      .map((r) => [r.attributes["exception.type"], r.attributes["exception.message"]]);
+    expect(described).toEqual([
+      ["Error", '{"code":"E_PAYMENT"}'],
+      ["Error", "42"],
+      ["Error", '{"code":"E_PAYMENT"}'],
+      ["TypeError", "x is undefined"],
+      [undefined, "plain text"],
+      ["ApiError", "status 500"],
+    ]);
+    expect(ran).toBe(0);
   });
 });
 

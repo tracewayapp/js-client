@@ -201,7 +201,7 @@ export class SessionRecorder {
     const tooStale = now - completed.startedAtMs >= 2 * this.segmentDuration;
     this.previous = tooStale ? null : completed;
     this.replaceCurrent();
-    this.recordFn?.takeFullSnapshot();
+    this.snapshot();
     // Notify subscribers about the completed segment after we've rotated so
     // they observe a stable recorder state. `endedAt` is the timestamp of
     // the last event included in the segment.
@@ -221,7 +221,7 @@ export class SessionRecorder {
   private store(event: eventWithTime): void {
     // An event that could not be masked is not kept: losing it costs part of the replay, keeping it could show
     // what the page masks.
-    if (!guarded("mask", () => (maskEvent(event, this.node), true), false))
+    if (!guarded("mask", () => (maskEvent(event, this.node, this.maskAllInputs), true), false))
       return;
     // Every policy passes the segment: an image whose inline source is removed keeps its box.
     const segment = this.current.images;
@@ -255,6 +255,15 @@ export class SessionRecorder {
       startedAt: completed.startedAt,
       endedAt: new Date(lastTs).toISOString(),
     };
+  }
+
+  /**
+   * Starts the current segment with a full snapshot. Called while the document is still loading, rrweb starts
+   * recording at the window's `load` event and refuses a snapshot until then, by throwing: its own first snapshot
+   * starts the segment then. It refuses the same way once another `record()` of the page was stopped.
+   */
+  private snapshot(): void {
+    guarded("replay", () => this.recordFn?.takeFullSnapshot());
   }
 
   /** A segment that leaves `current` takes no more pictures: what it holds may already be uploaded. */
@@ -326,16 +335,12 @@ export class SessionRecorder {
   startFresh(): void {
     this.previous = null;
     this.replaceCurrent();
-    if (this.stopFn) {
-      this.recordFn?.takeFullSnapshot();
-    }
+    if (this.stopFn) this.snapshot();
   }
 
   flush(): void {
     this.previous = null;
     this.replaceCurrent();
-    if (this.stopFn) {
-      this.recordFn?.takeFullSnapshot();
-    }
+    if (this.stopFn) this.snapshot();
   }
 }

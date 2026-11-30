@@ -1,5 +1,6 @@
 import { ControlState, ceilingsFrom, defaultSettings } from "@tracewayapp/core";
 import { describe, expect, it, vi } from "vitest";
+import { OtlpHttpSender } from "../otel/transport.js";
 import { MetricsRecorder } from "./metrics-recorder.js";
 
 const SESSION = "0a1b2c3d-0000-4000-8000-000000000001";
@@ -199,6 +200,51 @@ describe("MetricsRecorder", () => {
       await vi.advanceTimersByTimeAsync(1_000);
       expect(bodies).toHaveLength(1);
       metrics.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a payload sent again states when it is sent now and that it is a resend (js-n4)", async () => {
+    vi.useFakeTimers();
+    try {
+      const settings = defaultSettings();
+      settings.metrics.sampleRate = 1;
+      const posted: Array<Record<string, unknown>> = [];
+      // The recorder's payload goes through the SDK's sender, as in the client. The first upload gets no answer.
+      const sender = new OtlpHttpSender("https://traceway.example.com/api/otel/v1/metrics", () => ({}), async (_url, init) => {
+        const body = JSON.parse(String(init.body));
+        posted.push(Object.fromEntries(body.resourceMetrics[0].resource.attributes.map(
+          (a: { key: string; value: Record<string, unknown> }) => [a.key, Object.values(a.value)[0]],
+        )));
+        if (posted.length === 1) throw new Error("Network request failed");
+        return { ok: true, status: 200 };
+      }, true);
+      const metrics = new MetricsRecorder({
+        control: new ControlState(settings, ceilingsFrom()),
+        sessionId: () => SESSION,
+        resource: () => ({ "service.name": "com.example.shop" }),
+        send: (...args) => sender.send(...args),
+        scope: { name: "@tracewayapp/react-native", version: "2.1.0" },
+        installationId: () => "01a226c9-ad11-77a4-b9aa-dcf98eb34dc6",
+      });
+      metrics.start();
+      metrics.count("cart.item_added");
+      metrics.flush();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(posted).toHaveLength(1);
+      expect(posted[0]!["traceway.retry"]).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(posted).toHaveLength(2);
+      // The server takes "received minus sent_at" as the device's clock error, and refuses a second copy of a
+      // batch only when it says it is a resend.
+      expect({
+        sameBatch: posted[1]!["traceway.batch_id"] === posted[0]!["traceway.batch_id"],
+        retry: posted[1]!["traceway.retry"],
+        sentLaterMs: Number(posted[1]!["traceway.sent_at"]) - Number(posted[0]!["traceway.sent_at"]),
+      }).toEqual({ sameBatch: true, retry: true, sentLaterMs: 5_000 });
+      metrics.stop();
+      sender.stop();
     } finally {
       vi.useRealTimers();
     }

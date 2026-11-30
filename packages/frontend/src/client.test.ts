@@ -82,6 +82,23 @@ describe("TracewayFrontendClient", () => {
     expect(events(await exported(), "private-buffer")).toHaveLength(0);
   });
 
+  it("an exception while rrweb still waits for the page's load: the trigger completes and the status says no clip (js-r3)", async () => {
+    vi.mocked(record.takeFullSnapshot).mockImplementation(() => {
+      throw new Error("please take full snapshot after start recording");
+    });
+    try {
+      start({ sessionRecording: true });
+      await vi.waitFor(() => expect(record).toHaveBeenCalled());
+      client.captureException(new Error("before load"));
+      const records = await exported();
+      const [error] = events(records, "exception");
+      expect(error!.attributes["traceway.replay.status"]).toBe("buffer_unavailable");
+      expect(events(records, "traceway.trigger.fired").map((r) => r.attributes["traceway.trigger.id"])).toEqual(["default-exception"]);
+    } finally {
+      vi.mocked(record.takeFullSnapshot).mockReset();
+    }
+  });
+
   it("keeps the replay clip limit across a page reload in the same session", async () => {
     start({ sessionRecording: true });
     client.control.applyRemote({
@@ -383,6 +400,31 @@ describe("TracewayFrontendClient", () => {
       );
     },
   );
+
+  it("a stored batch whose upload is never answered is given up after 10 seconds, to be tried again (js-r7)", async () => {
+    start();
+    vi.useFakeTimers();
+    let aborted = false;
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation((_url, init) => {
+      init?.signal?.addEventListener("abort", () => { aborted = true; });
+      return new Promise<Response>(() => {});
+    });
+    try {
+      const body = JSON.stringify({ resourceLogs: [{ scopeLogs: [{ logRecords: [{ eventName: "exception" }] }] }] });
+      let result: string | undefined;
+      void client["sendOtlpJson"]("logs", body).then((sent) => { result = sent; });
+      await vi.advanceTimersByTimeAsync(9_000);
+      expect(fetchMock).toHaveBeenCalledOnce();
+      expect(result).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1_000);
+      // What the outbox waits for before it releases its lock and schedules the next attempt.
+      expect(result).toBe("retry");
+      expect(aborted).toBe(true);
+    } finally {
+      fetchMock.mockRestore();
+      vi.useRealTimers();
+    }
+  });
 
   it("streams exceptions with their id, session and context", async () => {
     start({ attributes: { tenant: "acme" } });

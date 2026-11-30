@@ -42,8 +42,11 @@ export interface MetricsRecorderDeps {
   control: ControlState;
   sessionId(): string | null;
   resource(): Record<string, unknown>;
-  /** Posts an OTLP/HTTP JSON metrics payload. */
-  send(body: string): Promise<unknown>;
+  /**
+   * Posts an OTLP/HTTP JSON metrics payload. `again` gives the body for an attempt after the first: the server
+   * corrects the device clock from the payload's send time and refuses a second copy only of a marked resend.
+   */
+  send(body: string, again: () => string): Promise<unknown>;
   scope: { name: string; version: string };
   dimensions?: Record<string, string>;
   /**
@@ -302,9 +305,8 @@ export class MetricsRecorder {
       if (typeof value === "string" && value) resource[key] = value;
     }
     for (const [key, value] of this.dimensions) resource[`custom.${key}`] = value;
-    const body = JSON.stringify(
-      encodeMetrics(batch, resource, this.deps.scope),
-    );
+    const payload = encodeMetrics(batch, resource, this.deps.scope);
+    const body = JSON.stringify(payload);
     if (utf8Length(body) > MAX_BODY_BYTES) {
       // A payload over the server's limit is sent as two; a single cell that is too large is dropped.
       const cells = batch.histograms.length + batch.sums.length;
@@ -323,8 +325,22 @@ export class MetricsRecorder {
       });
       return;
     }
+    // As the browser's recorder does for its one resend: the payload states the time of this attempt, and that
+    // it is not the first.
+    const again = (): string => {
+      const { attributes } = (
+        payload.resourceMetrics as Array<{
+          resource: { attributes: Array<{ key: string; value: unknown }> };
+        }>
+      )[0]!.resource;
+      for (const attribute of attributes)
+        if (attribute.key === "traceway.sent_at") attribute.value = { doubleValue: this.now() };
+      if (!attributes.some((attribute) => attribute.key === "traceway.retry"))
+        attributes.push({ key: "traceway.retry", value: { boolValue: true } });
+      return JSON.stringify(payload);
+    };
     const sent = Promise.resolve()
-      .then(() => this.deps.send(body))
+      .then(() => this.deps.send(body, again))
       .catch(() => undefined);
     this.uploads = Promise.all([this.uploads, sent]);
   }

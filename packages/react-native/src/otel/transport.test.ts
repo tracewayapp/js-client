@@ -102,6 +102,66 @@ describe("OtlpHttpSender", () => {
     expect(sender.dropped).toBe(10);
   });
 
+  it("gives up an upload that is never answered, even when fetch ignores its abort signal (js-n1)", async () => {
+    const bodies: string[] = [];
+    const signals: Array<AbortSignal | undefined> = [];
+    const fetchImpl = vi.fn<FetchLike>((_url, init) => {
+      bodies.push(String(init.body));
+      signals.push(init.signal);
+      // The network path died without a reset: this promise never settles, and nothing listens to the signal.
+      return bodies.length === 1
+        ? new Promise(() => {})
+        : Promise.resolve({ ok: true, status: 200 });
+    });
+    const sender = new OtlpHttpSender(URL, headers, fetchImpl);
+    void sender.send("a");
+    await vi.advanceTimersByTimeAsync(29_000);
+    let flushed = false;
+    void sender.flush().then(() => {
+      flushed = true;
+    });
+    void sender.send("b");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(flushed).toBe(false);
+    // 30 seconds without an answer: the upload failed, and it is tried again like any other that did.
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(flushed).toBe(true);
+    expect(signals[0]?.aborted).toBe(true);
+    expect(sender.pending()).toBe(2);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(bodies).toEqual(["a", "a", "b"]);
+    expect(sender.pending()).toBe(0);
+    expect(sender.dropped).toBe(0);
+  });
+
+  it("a flush before a retry is due is an attempt of its own: it uses up none of the batch's retries (js-n2)", async () => {
+    let online = false;
+    const fetchImpl = vi.fn<FetchLike>(async () => {
+      if (!online) throw new Error("Network request failed");
+      return { ok: true, status: 200 };
+    });
+    const sender = new OtlpHttpSender(URL, headers, fetchImpl);
+    await sender.send("report");
+    // No connection, and the app goes to the background and comes back four times in two seconds: each is a flush.
+    for (let i = 0; i < 4; i++) {
+      await vi.advanceTimersByTimeAsync(500);
+      await sender.flush();
+    }
+    expect(fetchImpl).toHaveBeenCalledTimes(5);
+    expect({ pending: sender.pending(), dropped: sender.dropped }).toEqual({ pending: 1, dropped: 0 });
+    // The retries stay where they were: 5 seconds after the first failure, then 30 seconds later.
+    await vi.advanceTimersByTimeAsync(2_999);
+    expect(fetchImpl).toHaveBeenCalledTimes(5);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fetchImpl).toHaveBeenCalledTimes(6);
+    online = true;
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(fetchImpl).toHaveBeenCalledTimes(6);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fetchImpl).toHaveBeenCalledTimes(7);
+    expect({ pending: sender.pending(), dropped: sender.dropped }).toEqual({ pending: 0, dropped: 0 });
+  });
+
   it("stop forgets what is queued and sends nothing more", async () => {
     const fetchImpl = vi.fn<FetchLike>(async () => ({ ok: false, status: 500 }));
     const sender = new OtlpHttpSender(URL, headers, fetchImpl);

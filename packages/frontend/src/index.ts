@@ -9,6 +9,8 @@ import {
 } from "./client.js";
 
 let client: TracewayFrontendClient | null = null;
+/** What the last `init()` that failed was warned of, until `shutdown()`. */
+let lastInitFailure: string | null = null;
 
 /**
  * Starts the SDK: `init({ token: "YOUR_TOKEN" })`, with `baseUrl` for a self-hosted server and any other options
@@ -43,9 +45,13 @@ export function init(
     // Undoes what a start that failed half-way installed. Synchronous up to its first await, so the warning below
     // is not recorded by the console instrumentation it removes.
     void next?.shutdown().catch(() => undefined);
-    guarded("init", () =>
-      console.warn("Traceway: init() failed and the SDK is off:", error),
-    );
+    guarded("init", () => {
+      // Once for the same mistake: a provider calls init() every time it mounts.
+      const failure = String(error);
+      if (failure === lastInitFailure) return;
+      lastInitFailure = failure;
+      console.warn("Traceway: init() failed and the SDK is off:", error);
+    });
   }
 }
 
@@ -211,6 +217,7 @@ export async function refreshConfig(): Promise<void> {
 export async function shutdown(): Promise<void> {
   const current = client;
   client = null;
+  lastInitFailure = null;
   await current?.shutdown().catch(() => undefined);
 }
 

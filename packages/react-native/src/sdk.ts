@@ -8,6 +8,8 @@ import {
 import { interactionOf, type TracewayInteraction } from "./interaction.js";
 
 let client: TracewayReactNativeClient | null = null;
+/** What the last `init()` that failed was warned of, until `shutdown()`. */
+let lastInitFailure: string | null = null;
 
 /** @internal — exposed for tests. */
 export function _getClient(): TracewayReactNativeClient | null {
@@ -38,9 +40,13 @@ export function init(
   } catch (error) {
     // Undoes what a start that failed half-way installed.
     void next?.shutdown().catch(() => undefined);
-    guarded("init", () =>
-      console.warn("Traceway: init() failed and the SDK is off:", error),
-    );
+    guarded("init", () => {
+      // Once for the same mistake: a provider calls init() every time it mounts.
+      const failure = String(error);
+      if (failure === lastInitFailure) return;
+      lastInitFailure = failure;
+      console.warn("Traceway: init() failed and the SDK is off:", error);
+    });
   }
 }
 
@@ -253,5 +259,6 @@ export async function refreshConfig(): Promise<void> {
 export async function shutdown(): Promise<void> {
   const current = client;
   client = null;
+  lastInitFailure = null;
   await current?.shutdown().catch(() => undefined);
 }

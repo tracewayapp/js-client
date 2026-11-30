@@ -122,7 +122,14 @@ export class SessionManager {
 
   nextSegmentIndex(): number {
     const index = this.segmentIndex++;
-    this.persist();
+    // The browser may discard a hidden page without a pagehide, and the next page continues only a session
+    // stored as closed: an index taken while hidden (the segment a hidden tab uploads, one that rotates there)
+    // must not store it as open again.
+    this.persist(
+      typeof document !== "undefined" && document.visibilityState === "hidden"
+        ? Date.now()
+        : undefined,
+    );
     return index;
   }
 

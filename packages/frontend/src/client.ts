@@ -114,7 +114,7 @@ import { ReplayController } from "./replay/replay-controller.js";
 import type { SessionInfo } from "./session/session-manager.js";
 import { SessionManager } from "./session/session-manager.js";
 import { RecordingsTransport } from "./transport/recordings.js";
-import { BodyEncoder, OtlpFetchTransport } from "./transport/otlp-fetch.js";
+import { BodyEncoder, fetchWithin, OtlpFetchTransport } from "./transport/otlp-fetch.js";
 import { MetricsRecorder } from "./otel/metrics-recorder.js";
 import { findRoute } from "./otel/route-detect.js";
 import { TelemetryPersistence } from "./persistence/telemetry-persistence.js";
@@ -141,6 +141,22 @@ const MAX_ATTRIBUTE_CHARS = 65_536;
 const MAX_DESCRIBED_BYTES = 56 * 1024;
 /** Marker events an `emit` action may set off through other triggers, one inside the other. */
 const MAX_EMIT_DEPTH = 4;
+
+/**
+ * An uncaught value that is neither an Error nor a string (`Promise.reject({ code: "E_PAYMENT" })`, `throw 42`)
+ * has no name, message or stack for the errors instrumentation to record: every one of them became the same empty
+ * exception. It is described as `captureException` describes such a value, without a stack, which it has none of.
+ */
+function undescribed(error: unknown): Record<string, string> {
+  if (typeof error === "string" || typeof (error as { message?: unknown })?.message === "string")
+    return {};
+  const message = cut(safeJson(error));
+  return {
+    "exception.type": "Error",
+    "exception.message": message,
+    "exception.stacktrace": `Error: ${message}`,
+  };
+}
 
 function cut(text: string): string {
   return typeof text === "string" && text.length > MAX_BODY_CHARS
@@ -886,7 +902,7 @@ export class TracewayFrontendClient {
     const instrumentations: Instrumentation[] = [
       new ErrorsInstrumentation({
         // Called with what was thrown right before the record is emitted.
-        applyCustomAttributes: (error) => ((this.thrown = error), {}),
+        applyCustomAttributes: (error) => ((this.thrown = error), undescribed(error)),
       }),
     ];
     // The fetch and XHR instrumentations call `Object.hasOwn` for every request. Where it is missing (before Chrome
@@ -1258,11 +1274,14 @@ export class TracewayFrontendClient {
       for (const step of steps) guarded("shutdown", step);
     };
     // Released before anything is awaited: a client started while this one is still flushing installs its own,
-    // and undoing them afterwards would take that client's `traceparent` propagation away.
+    // and undoing them afterwards would take that client's `traceparent` propagation away. The same for rrweb,
+    // whose "recording" flag belongs to its module: stopped later, it would switch the next client's recorder off.
+    // Closing the session has handed over the last segment by then.
     stop([
       () => this.stopSequenceActions?.(),
       () => this.opamp?.stop(),
       () => this.sessions.close(),
+      () => this.replay.stop(),
       () => this.deregisterInstrumentations?.(),
       () => this.restoreGlobals?.(),
       () => window.removeEventListener("resize", forgetViewport),
@@ -1275,7 +1294,6 @@ export class TracewayFrontendClient {
       () => this.metrics.stop(),
       () => this.persistence.stop(),
       () => this.tracewayPersistence?.stop(),
-      () => this.replay.stop(),
       () => this.sessions.stop(),
     ]);
     await Promise.all([
@@ -1406,8 +1424,8 @@ export class TracewayFrontendClient {
   /** One attempt; the recorder decides what a failure means. Resolves with the status, 0 without an answer. */
   private sendMetrics(body: string, keepalive: boolean): Promise<number> {
     if (typeof fetch === "undefined") return Promise.resolve(400);
-    const post = (sent: BodyInit, gzip: boolean) =>
-      fetch(this.endpoints.metrics, {
+    const post = (sent: BodyInit, gzip: boolean) => {
+      const init: RequestInit = {
         method: "POST",
         headers: {
           ...this.telemetryHeaders("metrics"),
@@ -1416,10 +1434,18 @@ export class TracewayFrontendClient {
         },
         body: sent,
         keepalive,
-      }).then(
+      };
+      // A closing page's request is left to the browser; any other is given up when it is not answered in time,
+      // which the recorder takes as a failed upload.
+      return (
+        keepalive
+          ? fetch(this.endpoints.metrics, init)
+          : fetchWithin(fetch, this.endpoints.metrics, init)
+      ).then(
         (response) => response.status,
         () => 0,
       );
+    };
     // A closing page's upload starts in this task.
     if (keepalive || !this.toTraceway("metrics")) return post(body, false);
     return this.encoder
@@ -1539,7 +1565,9 @@ export class TracewayFrontendClient {
         tracewayOnly || this.toTraceway(kind)
           ? await this.encoder.encode(body)
           : { body, gzip: false };
-      const response = await fetch(
+      // Not answered in time counts as not sent: the outbox must not hold its lock, or `flush()`, for good.
+      const response = await fetchWithin(
+        fetch,
         tracewayOnly
           ? `${this.endpoints.base}/api/otel/v1/logs`
           : kind === "logs"

@@ -3,7 +3,37 @@ import { gzipStream } from "../replay/off-thread.js";
 /** A smaller body is sent as it is. */
 const MIN_GZIP_CHARS = 1024;
 /** How long a body may take to compress before it is sent as it is. */
-const GZIP_TIMEOUT_MS = 5_000;
+export const GZIP_TIMEOUT_MS = 5_000;
+/** How long an upload outside the OTLP exporters may go unanswered, as the exporters' own timeout. */
+export const UPLOAD_TIMEOUT_MS = 10_000;
+
+/** `work`, or a rejection once `ms` have passed (`expired` runs first): nothing the SDK awaits waits without end. */
+export function within<T>(work: Promise<T>, ms: number, expired?: () => void): Promise<T> {
+  let timer: ReturnType<typeof setTimeout>;
+  return Promise.race([
+    work,
+    new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        expired?.();
+        reject(new Error("timeout"));
+      }, ms);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
+/**
+ * `send(url, init)`, aborted and rejected when it is not answered within `ms`: a connection that stalls, or a
+ * proxy that holds the request, otherwise keeps its sender, and `flush()` and `shutdown()`, waiting for good.
+ */
+export function fetchWithin(
+  send: typeof fetch,
+  url: string,
+  init: RequestInit,
+  ms = UPLOAD_TIMEOUT_MS,
+): Promise<Response> {
+  const controller = new AbortController();
+  return within(send(url, { ...init, signal: controller.signal }), ms, () => controller.abort());
+}
 
 /**
  * Gzips what the SDK uploads to Traceway as OTLP JSON (logs, spans, metrics), which compresses five to twenty
