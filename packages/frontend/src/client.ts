@@ -48,6 +48,7 @@ import {
   generateUUID,
   IMAGE_POLICIES,
   parseSettingsDocument,
+  RefusalGates,
   resolveEndpoints,
   RingBuffer,
   safeJson,
@@ -55,6 +56,7 @@ import {
   setupWarning,
   SEVERITIES,
   startOptions,
+  traceHeaderUrlPattern,
   TriggerEngine,
   unitHash,
   uuidToBytes,
@@ -382,8 +384,9 @@ export interface TracewayFrontendOptions {
   captureHttpServerErrors?: boolean;
   /**
    * Cross-origin URLs that receive the W3C `traceparent` header (same-origin requests always do). A string names
-   * every URL that starts with it (`"https://api.example.com/"`), as `propagateTraceHeaderUrls` does on the mobile
-   * SDKs; a RegExp is tested against the whole URL. An empty string names none.
+   * every URL that starts with it (`"https://api.example.com/v1/"`), as `propagateTraceHeaderUrls` does on the
+   * mobile SDKs, and one that names a host (`"https://api.example.com"`) that host only, on any port unless it
+   * names one; a RegExp is tested against the whole URL. An empty string names none.
    */
   propagateTraceHeaderCorsUrls?: Array<string | RegExp>;
   /**
@@ -501,6 +504,11 @@ export class TracewayFrontendClient {
 
   private readonly sessions: SessionManager;
   private readonly replay: ReplayController;
+  /**
+   * The pauses of the endpoints, one per URL. After a 401, 403 or 404 an endpoint gets no request until its pause
+   * is over: from the exporters, the outbox, the metrics or the replay, whichever of them post to it.
+   */
+  private readonly gates = new RefusalGates();
   private readonly recordings: RecordingsTransport;
   private tracewaySink: BatchLogRecordProcessor | null = null;
   private tracewayPersistence: TelemetryPersistence | null = null;
@@ -661,6 +669,8 @@ export class TracewayFrontendClient {
         return accepted;
       },
       () => this.scheduleHealth(),
+      undefined,
+      this.gates.of(this.endpoints.recordings),
     );
     this.sessions = new SessionManager({
       storeKey: `traceway:session:${token}`,
@@ -759,6 +769,7 @@ export class TracewayFrontendClient {
       sessionId: () => this.sessions.currentId(),
       resource: () => this.resourceAttributes,
       send: (body, keepalive) => this.sendMetrics(body, keepalive),
+      gate: this.gates.of(this.endpoints.metrics),
       scope: { name: SCOPE_NAME, version: SDK_VERSION },
       storage: {
         get: (name) =>
@@ -915,12 +926,12 @@ export class TracewayFrontendClient {
       const corsUrls = this.options.propagateTraceHeaderCorsUrls;
       const networkConfig = {
         ignoreUrls: [ownUrls],
-        // A string names the URLs that start with it, as on the mobile SDKs; the instrumentation itself would
-        // only take the one URL equal to it.
+        // A string names the URLs that start with it, as on the mobile SDKs, and a string that names a host only
+        // that host; the instrumentation itself would only take the one URL equal to it.
         propagateTraceHeaderCorsUrls: Array.isArray(corsUrls)
           ? corsUrls
               .filter((url) => url instanceof RegExp || (typeof url === "string" && url))
-              .map((url) => (typeof url === "string" ? new RegExp(`^${escapeRegExp(url)}`) : url))
+              .map((url) => (typeof url === "string" ? traceHeaderUrlPattern(url) : url))
           : undefined,
       };
       instrumentations.push(
@@ -1503,9 +1514,10 @@ export class TracewayFrontendClient {
    */
   private sending<T>(exporter: T, kind?: "logs" | "traces"): T {
     const delegate = (exporter as { _delegate?: { _transport?: unknown } })._delegate;
+    const url = kind ? this.endpoints[kind] : `${this.endpoints.base}/api/otel/v1/logs`;
     if (delegate?._transport)
       delegate._transport = new OtlpFetchTransport(
-        kind ? this.endpoints[kind] : `${this.endpoints.base}/api/otel/v1/logs`,
+        url,
         {
           ...(kind
             ? this.telemetryHeaders(kind)
@@ -1513,6 +1525,7 @@ export class TracewayFrontendClient {
           "Content-Type": "application/json",
         },
         !kind || this.toTraceway(kind) ? this.encoder : null,
+        this.gates.of(url),
       );
     return exporter;
   }
@@ -1530,12 +1543,20 @@ export class TracewayFrontendClient {
     return ["errors", "messages", "control"].includes(classifyLog(name));
   }
 
+  /**
+   * One attempt for a batch that was stored: of the outbox, or of the buffer of an earlier page. `paused` when its
+   * endpoint is paused after a refusal: nothing was posted, and the outbox keeps the batch as it is.
+   */
   private async sendOtlpJson(
     kind: StoredBatch["kind"],
     body: string,
     keepalive = false,
     tracewayOnly = false,
   ): Promise<SendResult> {
+    const url = tracewayOnly ? `${this.endpoints.base}/api/otel/v1/logs` : this.endpoints[kind];
+    // Asked before anything of the batch is sent: what waits on the device for a paused endpoint stays whole.
+    const gate = this.gates.of(url);
+    if (gate.paused()) return "paused";
     if (!tracewayOnly && kind === "logs" && this.tracewayPersistence) {
       const tracewayBody = filterRequest(
         kind,
@@ -1568,11 +1589,7 @@ export class TracewayFrontendClient {
       // Not answered in time counts as not sent: the outbox must not hold its lock, or `flush()`, for good.
       const response = await fetchWithin(
         fetch,
-        tracewayOnly
-          ? `${this.endpoints.base}/api/otel/v1/logs`
-          : kind === "logs"
-            ? this.endpoints.logs
-            : this.endpoints.traces,
+        url,
         {
           method: "POST",
           keepalive:
@@ -1587,6 +1604,7 @@ export class TracewayFrontendClient {
           body: encoded.body as BodyInit,
         },
       );
+      gate.answered(response.status);
       if (response.ok) return "sent";
       return response.status === 429 || response.status >= 500
         ? "retry"

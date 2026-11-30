@@ -231,7 +231,7 @@ both pages are counted.
 | `version` | none | `service.version`; rules can target releases with it |
 | `environment` | none | `deployment.environment.name` |
 | `attributes` | `{}` | Initial global attributes, see `setAttribute` |
-| `debug` | `false` | Logs with the page's own `console.warn`, so Traceway never records the lines: the start (`Traceway: started (…/api/otel/v1/logs), session …`), remote config applied, rejected or unavailable, every dropped exception or message and why (`ignoreErrors`, `beforeCapture`, `errorLimits`, the session upload budget `collectionLimits`), a repeated `init()`, the Vue plugin's caught errors, and SDK failures it contained |
+| `debug` | `false` | Logs with the page's own `console.warn`, so Traceway never records the lines: the start (`Traceway: started (…/api/otel/v1/logs), session …`), remote config applied, rejected or unavailable, an endpoint that refuses the token or the address (uploads to it pause), every dropped exception or message and why (`ignoreErrors`, `beforeCapture`, `errorLimits`, the session upload budget `collectionLimits`), a repeated `init()`, the Vue plugin's caught errors, and SDK failures it contained |
 | `ignoreErrors` | `DEFAULT_IGNORE_PATTERNS` | `string \| RegExp` patterns matched against `Type: message`; matching exceptions and messages are dropped |
 | `beforeCapture` | none | `({ error, type, message, isMessage, stack, attributes }) => boolean` (`TracewayCapturedError`); return `false` to drop. `error` is what was thrown or passed to `captureException`, undefined for a message; `isMessage` is true for `captureMessage` |
 | `errorLimits` | `{ maxPerMinute: 60, duplicateWindowMs: 1000 }` | Per-client rolling error limit and duplicate suppression |
@@ -252,7 +252,7 @@ both pages are counted.
 | `metricDimensions` | none | Up to two dimensions of your own on every performance metric, e.g. `{ plan: "pro" }`; never a user id |
 | `detectRoutes` | `true` | Name each view by the route template of the app's router when the router can be read from the page; see [Route names](#route-names) |
 | `captureHttpServerErrors` | `false` | Report fetch / XHR responses with status >= 500 as message issues |
-| `propagateTraceHeaderCorsUrls` | none | Cross-origin URLs that get the W3C `traceparent` header (same-origin requests always do): a string matches every URL that starts with it, a `RegExp` is tested against the URL |
+| `propagateTraceHeaderCorsUrls` | none | Cross-origin URLs that get the W3C `traceparent` header (same-origin requests always do): a string matches every URL that starts with it, and one that names a host (`"https://api.example.com"`) that host only; a `RegExp` is tested against the URL |
 | `logExporter`, `spanExporter` | none | Advanced: replace the OTLP/HTTP exporter of logs or spans, e.g. with an in-memory exporter in tests |
 
 The `capture*`, `sessionRecording`, `replayImages` and `sessions` options are **ceilings**: collection settings, local or remote, can switch
@@ -388,9 +388,10 @@ reference, as under `"wifi"`:
 - **It fits.** It is drawn at its displayed size: a picture with transparency as PNG at most 192 px on the longest
   side (never JPEG, which would replay its transparent pixels as black), any other as JPEG at quality 0.45 at most
   384 px. One larger than 48 KiB is tried once at half the size and otherwise left as a URL. The SDK keeps up to 128
-  pictures for the next snapshots (the one used longest ago makes room), adds at most 4 MiB of them to a session's
-  recording and 128 KiB to a segment (below), and spends at most 16 ms on them per snapshot; what is left is added
-  at the next snapshot.
+  pictures for the next snapshots (the one used longest ago makes room), adds at most 128 KiB of them to a segment
+  (below) and stops adding them once a session's uploads have carried 4 MiB (a segment that is buffered and never
+  uploaded does not count), and spends at most 16 ms on them per snapshot; what is left is added at the next
+  snapshot.
 
 Where the browser allows it (a Worker with `OffscreenCanvas` and `createImageBitmap`), the scaling and encoding run
 in a Worker of the SDK's own, and the page's main thread only hands it each picture. The Worker also gzips the replay
@@ -404,7 +405,8 @@ is closing compresses what fits its last upload at once, on the main thread. rrw
 as always.
 
 The browser has no network type check: `"wifi"` behaves like the mobile SDKs on a metered network. Session events
-carry `traceway.replay.images` (the policy that applies, ceiling included) and `traceway.replay.image_bytes`.
+carry `traceway.replay.images` (the policy that applies, ceiling included) and `traceway.replay.image_bytes`, the
+characters of copies the session's uploads have carried.
 
 With `"always"`, a replay segment holds at most 128 KiB (131,072 characters) of these copies, counting every
 occurrence of a copy in its snapshot. A segment that would go over it loses the copies and nothing else:
@@ -443,12 +445,13 @@ Every `fetch` / `XHR` is an OpenTelemetry CLIENT span, and same-origin requests 
 a backend instrumented with OpenTelemetry joins the same trace. List cross-origin APIs in
 `propagateTraceHeaderCorsUrls` (their CORS policy must allow the `traceparent` header): a string matches every
 request URL that starts with it, as `propagateTraceHeaderUrls` does on the mobile SDKs, and a `RegExp` is tested
-against the URL. End a host with a slash, so that a longer host name does not match it too:
+against the URL. An entry that names a host (`'https://api.example.com'`) matches that host only, on any port
+unless it names one: not `api.example.com.other.net`, and not a URL that has it before an `@`:
 
 ```ts
 init({
   token: 'YOUR_TOKEN',
-  propagateTraceHeaderCorsUrls: ['https://api.example.com/', /^https:\/\/[a-z]+\.internal\.example\.com\//],
+  propagateTraceHeaderCorsUrls: ['https://api.example.com', /^https:\/\/[a-z]+\.internal\.example\.com\//],
 });
 ```
 
@@ -742,6 +745,13 @@ batch under 1 KB, one sent while the page is hidden or closing, and everything s
 otherwise is retried and then kept for the next page. No upload waits without end: a request for logs, spans or
 metrics that is not answered within 10 seconds, and a replay upload not answered within 30, counts as failed.
 
+A server that refuses the token or the address (a 401, 403 or 404) is not asked again with every batch: the endpoint
+that refused (logs, traces, metrics and replay each on their own) gets no request for 1 minute, then one upload is
+tried; each further refusal doubles the pause, up to 30 minutes, and the first upload the server takes ends it. What
+the SDK would have sent during a pause is dropped, a closing page's uploads included; what already waits in
+IndexedDB or `localStorage` is not sent during a pause and not deleted by it. The pause is the page's: the next page
+load asks again. With `debug: true` the refusal is logged once.
+
 Buffered telemetry shares one byte/age budget across pages. IndexedDB stores it per session, with a bounded
 sessionStorage navigation checkpoint because unload-time asynchronous writes can be abandoned. Replay segments
 stay in memory. Failed OTLP exports retry with backoff and on connectivity recovery; durable delivery is best effort
@@ -782,7 +792,8 @@ What differs:
   `getInstanceId()` and `currentSessionId()` are functions (iOS has the properties `instanceId` and
   `currentSessionId`); `flush(timeoutMs?)` takes milliseconds (Swift `flush(timeout:)` takes seconds);
   cross-origin trace headers are set with `propagateTraceHeaderCorsUrls` (apps: `propagateTraceHeaderUrls`), where
-  a string matches the URLs that start with it on every platform (the browser, like Flutter, also takes a `RegExp`);
+  a string matches the URLs that start with it on every platform, and one that names a host that host only (the
+  browser, like Flutter, also takes a `RegExp`);
   the switch that allows replay at all is `sessionRecording` here, on by default (apps: `screenCapture`, off by
   default), so a page that must not be recorded sets `sessionRecording: false`;
   `tracer()` is a function (`Traceway.tracer` on the apps). `app.screen.name` is the route template when one is

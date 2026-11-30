@@ -3,6 +3,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 let emit: ((e: unknown) => void) | null = null;
 /** rrweb called while the document is still loading: it starts recording at the window's `load` event. */
 let waitingForLoad = false;
+/** The pictures the page shows, by the id rrweb's mirror has them under: a snapshot carries a node for each. */
+let page = new Map<number, HTMLImageElement>();
 vi.mock("@rrweb/record", () => {
   const record = Object.assign(
     vi.fn((opts: { emit: (e: unknown) => void }) => {
@@ -16,8 +18,28 @@ vi.mock("@rrweb/record", () => {
       takeFullSnapshot: vi.fn(() => {
         if (waitingForLoad) throw new Error("please take full snapshot after start recording");
         emit?.({ type: 4, timestamp: Date.now(), data: {} });
-        emit?.({ type: 2, timestamp: Date.now(), data: {} });
+        emit?.({
+          type: 2,
+          timestamp: Date.now(),
+          data:
+            page.size === 0
+              ? {}
+              : {
+                  node: {
+                    type: 0,
+                    id: 1,
+                    childNodes: [...page].map(([id, img]) => ({
+                      type: 2,
+                      id,
+                      tagName: "img",
+                      attributes: { src: img.getAttribute("src") },
+                      childNodes: [],
+                    })),
+                  },
+                },
+        });
       }),
+      mirror: { getNode: (id: number) => page.get(id) ?? null },
     },
   );
   return { record };
@@ -75,6 +97,7 @@ afterEach(() => {
   sessionStorage.clear();
   emit = null;
   waitingForLoad = false;
+  page = new Map();
 });
 
 describe("ReplayController", () => {
@@ -91,13 +114,15 @@ describe("ReplayController", () => {
       emit!({ type: 2, timestamp: now - SEGMENT_MS - 1 });
       // Fills segment 0, which streams; the in-progress one starts with the next snapshot.
       emit!({ type: 3, timestamp: now });
+      // The transport took segment 0: the session is charged for its pictures.
+      expect(exposed).toHaveBeenCalledOnce();
       replay.flush(60_000, "first");
       expect(replay.lastFlushSegments).toBe(0);
-      expect(exposed).not.toHaveBeenCalled();
+      expect(exposed).toHaveBeenCalledOnce();
       acceptPartial = true;
       replay.flush(60_000, "second");
       expect(replay.lastFlushSegments).toBe(1);
-      expect(exposed).toHaveBeenCalledOnce();
+      expect(exposed).toHaveBeenCalledTimes(2);
     } finally {
       exposed.mockRestore();
       transport.discard();
@@ -509,3 +534,175 @@ describe("ReplayController", () => {
     next.stop();
   });
 });
+
+describe("the session's 4 MiB of pictures count what is uploaded (js-f4)", () => {
+  /** The characters of one picture's copy: two of them fit a segment's 128 KiB. */
+  const COPY = 50 * 1024;
+  let nextId = 100;
+
+  /** The page now shows these new pictures, loaded, and no others. */
+  function show(count: number) {
+    page = new Map();
+    for (let i = 0; i < count; i++) {
+      const id = nextId++;
+      const img = document.createElement("img");
+      img.setAttribute("src", `https://app.test/photo-${id}.jpg`);
+      for (const [key, value] of Object.entries({ complete: true, naturalWidth: 300, naturalHeight: 200, width: 300, height: 200 }))
+        Object.defineProperty(img, key, { configurable: true, value });
+      page.set(id, img);
+    }
+  }
+
+  /** The copies in what the transport took, in upload order: their count and their characters. */
+  function pictures(segments: RecordingSegment[]) {
+    let copies = 0;
+    let bytes = 0;
+    for (const segment of segments)
+      for (const event of segment.events as Array<{ type: number; data?: { node?: { childNodes?: Array<{ attributes: Record<string, unknown> }> } } }>)
+        for (const node of (event.type === 2 && event.data?.node?.childNodes) || [])
+          if (typeof node.attributes.rr_dataURL === "string") {
+            copies++;
+            bytes += node.attributes.rr_dataURL.length;
+          }
+    return { copies, bytes };
+  }
+
+  /** A controller on a transport that takes every segment, with the uploads it took and a clock the test moves. */
+  async function recording(mode: "buffer" | "stream", onTestFinished: (fn: () => void) => void) {
+    vi.spyOn(performance, "now").mockReturnValue(0);
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
+      drawImage() {},
+      getImageData: () => ({ data: new Uint8ClampedArray([0, 0, 0, 255]) }),
+    } as any);
+    vi.spyOn(HTMLCanvasElement.prototype, "toDataURL").mockReturnValue("data:image/jpeg;base64,".padEnd(COPY, "A"));
+    const uploads: RecordingSegment[][] = [];
+    const taken: RecordingSegment[] = [];
+    const transport = new RecordingsTransport("u", "t", async () => new Response(null), (_segment, serialized) => {
+      taken.push(JSON.parse(serialized));
+      return true;
+    });
+    const send = transport.send.bind(transport);
+    transport.send = (segments, options) => {
+      const from = taken.length;
+      const count = send(segments, options);
+      uploads.push(taken.slice(from));
+      return count;
+    };
+    const { replay, session } = setup(transport);
+    replay.apply(mode, { ...options, images: "always" });
+    await vi.waitFor(() => expect(emit).not.toBeNull());
+    vi.useFakeTimers({ toFake: ["Date"] });
+    onTestFinished(() => {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+      transport.discard();
+      replay.stop();
+      session.stop();
+    });
+    let now = Date.now();
+    return {
+      replay,
+      session,
+      uploads,
+      taken,
+      /** Moves the clock. */
+      wait: (ms: number) => vi.setSystemTime((now += ms)),
+      /** The event that fills the segment: it is completed, and the next starts with a snapshot of the page. */
+      fill: () => {
+        vi.setSystemTime((now += SEGMENT_MS));
+        emit!({ type: 3, timestamp: now, data: { source: 2 } });
+      },
+    };
+  }
+
+  it("buffering, pictures that never leave the device spend nothing: a later exception's clip has its pictures", async ({ onTestFinished }) => {
+    const { replay, session, uploads, taken, wait, fill } = await recording("buffer", onTestFinished);
+    // Forty minutes of browsing with nothing uploaded: 81 segments, each showing two new pictures, 8 MiB in all.
+    show(2);
+    record.takeFullSnapshot();
+    for (let i = 0; i < 80; i++) {
+      show(2);
+      fill();
+    }
+    expect(uploads).toEqual([]);
+    const beforeAnyUpload = replay.imageBytes();
+
+    // An exception ten seconds later: the segment that ended within the lookback and the one in progress.
+    wait(10_000);
+    replay.flush(30_000, "first");
+    expect(uploads).toHaveLength(1);
+    expect(uploads[0]!.map((segment) => segment.exceptionId)).toEqual(["first", "first"]);
+    expect({ beforeAnyUpload, ...pictures(uploads[0]!), imageBytes: replay.imageBytes() }).toEqual({
+      beforeAnyUpload: 0,
+      copies: 4,
+      bytes: 4 * COPY,
+      imageBytes: 4 * COPY,
+    });
+    expect(JSON.parse(sessionStorage.getItem("traceway:replay-image-bytes")!)).toEqual([session.currentId(), 4 * COPY]);
+
+    // A second exception five seconds later. The buffered segment the first clip took is still inside this lookback:
+    // it went up once and is not sent or counted again. The new segment shows the same two pictures, sent again.
+    wait(5_000);
+    replay.flush(30_000, "second");
+    expect(uploads).toHaveLength(2);
+    expect(uploads[1]!.map((segment) => segment.exceptionId)).toEqual(["second"]);
+    expect(new Set(taken.map((segment) => segment.segmentIndex)).size).toBe(3);
+    expect({ ...pictures(uploads[1]!), imageBytes: replay.imageBytes() }).toEqual({
+      copies: 2,
+      bytes: 2 * COPY,
+      imageBytes: 6 * COPY,
+    });
+    expect(replay.imageBytes()).toBe(pictures(taken).bytes);
+  });
+
+  it("buffering, a segment the buffer let go of unsent is never counted", async ({ onTestFinished }) => {
+    const { replay, uploads, taken, wait, fill } = await recording("buffer", onTestFinished);
+    show(2);
+    record.takeFullSnapshot();
+    for (let i = 0; i < 12; i++) fill();
+    // The buffer keeps ten minutes and a megabyte. An hour later nothing in it is recent enough for a clip.
+    wait(3_600_000);
+    replay.flush(30_000, "late");
+    expect(uploads).toHaveLength(1);
+    expect(uploads[0]).toHaveLength(1);
+    expect(replay.imageBytes()).toBe(pictures(taken).bytes);
+    expect(replay.imageBytes()).toBe(2 * COPY);
+  });
+
+  it("streaming, pictures an exception's clip and then their segment both carry are counted once", async ({ onTestFinished }) => {
+    const { replay, uploads, fill } = await recording("stream", onTestFinished);
+    show(2);
+    record.takeFullSnapshot();
+    // The clip is the segment as it stands, and an upload of its own; a second exception sends the same again.
+    replay.flush(30_000, "first");
+    replay.flush(30_000, "second");
+    expect(uploads.map((segments) => pictures(segments).copies)).toEqual([2, 2]);
+    expect(replay.imageBytes()).toBe(2 * COPY);
+    // The segment completes and goes up under the session with the same two pictures.
+    show(0);
+    fill();
+    expect(uploads.map((segments) => pictures(segments).copies)).toEqual([2, 2, 2]);
+    expect(uploads[2]![0]!.exceptionId).toBeUndefined();
+    expect(replay.imageBytes()).toBe(2 * COPY);
+  });
+
+  it("streaming, pictures are counted as their segments go up, and stop within a segment of 4 MiB", async ({ onTestFinished }) => {
+    const { replay, uploads, taken, fill } = await recording("stream", onTestFinished);
+    show(2);
+    record.takeFullSnapshot();
+    for (let i = 0; i < 60; i++) {
+      show(2);
+      fill();
+    }
+    // The session ends: its last segment goes up as well.
+    replay.onSessionEnd(false);
+    expect(uploads).toHaveLength(61);
+    const perSegment = uploads.map((segments) => pictures(segments).copies);
+    // Both pictures in each of the first 40 segments (4,096,000 characters), none from the 44th on.
+    expect(perSegment.slice(0, 40)).toEqual(Array(40).fill(2));
+    expect(perSegment.slice(43)).toEqual(Array(18).fill(0));
+    expect(replay.imageBytes()).toBe(pictures(taken).bytes);
+    expect(Math.abs(replay.imageBytes() - 4 * 1024 * 1024)).toBeLessThanOrEqual(128 * 1024);
+  });
+});
+

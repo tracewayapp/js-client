@@ -315,7 +315,7 @@ Every request is a CLIENT span with `http.request.method`, `url.full`, `server.a
 <TracewayProvider token="YOUR_TOKEN" options={{ propagateTraceHeaderCorsUrls: ["https://api.example.com"] }}>
 ```
 
-A string names the URLs that start with it, a `RegExp` those it matches. No URL gets the header unless it is named, because a React Native app has no origin of its own.
+A string names the URLs that start with it, a `RegExp` those it matches. An entry that names a host, as above, names that host only, on any port unless it names one: not `api.example.com.other.net`, and not a URL that has it before an `@`. No URL gets the header unless it is named, because a React Native app has no origin of its own.
 
 ## Metrics
 
@@ -374,7 +374,8 @@ See the [React Native guide](https://docs.tracewayapp.com/client/react-native) f
 
 Limits worth knowing:
 
-- Telemetry waiting to be sent is kept in memory. What is queued when the app is killed is lost; a failed upload (no connection, no answer within 30 seconds, a 429 or 5xx) is retried after 5, 30 and 120 seconds while the app runs, then dropped.
+- Telemetry waiting to be sent is kept in memory (at most 50 requests and 4 MiB per signal; the oldest go first). What is queued when the app is killed is lost. While the app runs, an upload that got no answer (no connection, or none within 30 seconds) is tried again after 5 seconds, then 10, 20 and so on up to every 5 minutes, until the server answers. An upload the server answered with a 429 or 5xx is retried after 5, 30 and 120 seconds, then dropped.
+- A server that refuses the token or the address (a 401, 403 or 404) is not asked again with every batch: what is queued for that signal is dropped and nothing is sent to it for a minute, then one request is tried; each further refusal doubles the pause, up to 30 minutes, and the first upload the server takes ends it. With `debug: true` the refusal is logged once.
 - A React Native app must not also start the native Traceway Android or iOS SDK with `screenCapture` on: one recorder runs per process, and the first to start keeps the screen.
 - Native crashes (a crash outside JavaScript) are not reported by this package, and it has none of the native SDKs' app vitals: app start, time to display, slow and frozen frames, hangs, memory.
 - An app built with React Native's legacy-module interop compiled out has no native module, and so no replay.

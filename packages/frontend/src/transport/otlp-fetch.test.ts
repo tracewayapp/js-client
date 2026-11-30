@@ -3,6 +3,7 @@ import { IDBFactory } from "fake-indexeddb";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { InMemorySpanExporter } from "@opentelemetry/sdk-trace";
+import { RefusalGate, RefusalGates } from "@tracewayapp/core";
 
 vi.mock("@rrweb/record", () => ({
   record: Object.assign(
@@ -288,5 +289,199 @@ describe("the SDK's own exporters", () => {
     } finally {
       await started.shutdown();
     }
+  });
+});
+
+describe("a server that refuses the token or the address (backoff)", () => {
+  const LOGS = "https://traceway.test/api/otel/v1/logs";
+  const TRACES = "https://traceway.test/api/otel/v1/traces";
+  /** The seconds since `start` at which each request left. */
+  let at: number[];
+  let start: number;
+
+  /** The server answers the requests with `statuses`, in order; 0 is no answer. */
+  function answers(statuses: number[]): void {
+    answer = () => {
+      at.push((Date.now() - start) / 1000);
+      const status = statuses[Math.min(at.length, statuses.length) - 1]!;
+      if (status === 0) throw new Error("Failed to fetch");
+      return new Response(null, { status });
+    };
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    at = [];
+    start = Date.now();
+  });
+
+  it.each([401, 403, 404])("that answers %i is asked again after 1 minute, then 2, 4, 8, 16, 30 and 30", async (status) => {
+    answers([status]);
+    const transport = new OtlpFetchTransport(LOGS, HEADERS, null, new RefusalGate(LOGS));
+    // The app goes on recording: a batch every 10 seconds for 100 minutes.
+    const results: Awaited<ReturnType<OtlpFetchTransport["send"]>>[] = [];
+    while (Date.now() - start < 6_000_000) {
+      results.push(await transport.send(body(300), 10_000));
+      await vi.advanceTimersByTimeAsync(10_000);
+    }
+    expect(at).toEqual([0, 60, 180, 420, 900, 1860, 3660, 5460]);
+    // Posted or not, each batch is given back as refused: the exporter drops it, and nothing keeps it for later.
+    expect(results).toHaveLength(600);
+    expect(results.filter((result) => result.status !== "failure" || !(result.error instanceof OtlpRefused))).toEqual([]);
+  });
+
+  it("a 2xx after a pause ends the backoff: the next refusal pauses for one minute again", async () => {
+    answers([401, 401, 200, 200, 401, 401]);
+    const transport = new OtlpFetchTransport(LOGS, HEADERS, null, new RefusalGate(LOGS));
+    // 401 at 0 pauses until 60, 401 at 60 until 180, where the server takes the batch; refused again at 200.
+    for (let i = 0; i < 27; i++) {
+      await transport.send(body(300), 10_000);
+      await vi.advanceTimersByTimeAsync(10_000);
+    }
+    expect(at).toEqual([0, 60, 180, 190, 200, 260]);
+  });
+
+  it.each([400, 413, 422])("a %i drops that batch only: the next one is sent", async (status) => {
+    answers([status]);
+    const transport = new OtlpFetchTransport(LOGS, HEADERS, null, new RefusalGate(LOGS));
+    for (let i = 0; i < 3; i++) await expect(transport.send(body(300), 10_000)).resolves.toMatchObject({ status: "failure" });
+    expect(at).toEqual([0, 0, 0]);
+  });
+
+  it("each endpoint pauses on its own: a refused logs endpoint does not stop the spans", async () => {
+    answer = (post) => new Response(null, { status: post.url === LOGS ? 401 : 200 });
+    const gates = new RefusalGates();
+    const logs = new OtlpFetchTransport(LOGS, HEADERS, null, gates.of(LOGS));
+    const traces = new OtlpFetchTransport(TRACES, HEADERS, null, gates.of(TRACES));
+    for (let i = 0; i < 3; i++) {
+      await logs.send(body(300), 10_000);
+      await expect(traces.send(body(300), 10_000)).resolves.toEqual({ status: "success" });
+    }
+    expect(posts.map((post) => post.url)).toEqual([LOGS, TRACES, TRACES, TRACES]);
+  });
+
+  it("a probe that gets no answer or a 503 is tried again as usual and keeps the backoff where it was", async () => {
+    vi.spyOn(Math, "random").mockReturnValue(0.5);
+    answers([401, 0, 503, 401, 200]);
+    const transport = new OtlpFetchTransport(LOGS, HEADERS, null, new RefusalGate(LOGS));
+    await transport.send(body(300), 10_000);
+    await vi.advanceTimersByTimeAsync(60_000);
+    // The probe at 60: no answer (again after 1 s), a 503 (again after 1.5 s), then the second refusal: 2 minutes.
+    const probe = transport.send(body(300), 10_000);
+    await vi.advanceTimersByTimeAsync(2_500);
+    await expect(probe).resolves.toMatchObject({ status: "failure" });
+    expect(at).toEqual([0, 60, 61, 62.5]);
+    await vi.advanceTimersByTimeAsync(119_999);
+    await transport.send(body(300), 10_000);
+    expect(at).toEqual([0, 60, 61, 62.5]);
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(transport.send(body(300), 10_000)).resolves.toEqual({ status: "success" });
+    expect(at).toEqual([0, 60, 61, 62.5, 182.5]);
+    vi.restoreAllMocks();
+  });
+
+  it("a batch that waits for its next try is not posted once the endpoint is paused", async () => {
+    vi.spyOn(Math, "random").mockReturnValue(0.5);
+    const gate = new RefusalGate(LOGS);
+    const exporter = new OtlpFetchTransport(LOGS, HEADERS, null, gate);
+    answers([503, 401]);
+    const waiting = exporter.send(body(300), 10_000);
+    await vi.advanceTimersByTimeAsync(500);
+    // Another sender of the same endpoint is refused while the batch waits a second for its second try.
+    await new OtlpFetchTransport(LOGS, HEADERS, null, gate).send(body(300), 10_000);
+    await vi.advanceTimersByTimeAsync(500);
+    const result = await waiting;
+    expect(at).toEqual([0, 0.5]);
+    expect(result.status === "failure" && result.error instanceof OtlpRefused).toBe(true);
+    vi.restoreAllMocks();
+  });
+
+  describe("the client", () => {
+    function client(extra: Record<string, unknown> = {}): TracewayFrontendClient {
+      return new TracewayFrontendClient({
+        token: "tok",
+        baseUrl: "https://traceway.test",
+        remoteConfig: false,
+        sessionRecording: false,
+        captureWebVitals: false,
+        captureResourceTiming: false,
+        captureMetrics: false,
+        sessions: false,
+        collection: { signals: { network: { mode: "stream" }, custom: { mode: "stream" } } },
+        ...extra,
+      });
+    }
+    const outboxOf = (started: TracewayFrontendClient) =>
+      (started as unknown as { persistence: { outbox: { drain(): Promise<void> } } }).persistence.outbox;
+
+    beforeEach(() => {
+      // Only the clock is the test's: the client's storage and exporters run on real timers.
+      vi.useRealTimers();
+      vi.useFakeTimers({ toFake: ["Date"] });
+      start = Date.now();
+    });
+
+    it("asks a logs endpoint that answers 401 once per pause, keeps nothing for later, and goes on sending spans", async () => {
+      answer = (post) => {
+        if (post.url !== LOGS) return new Response(null, { status: 200 });
+        at.push((Date.now() - start) / 1000);
+        return new Response(null, { status: 401 });
+      };
+      const started = client();
+      started.start();
+      try {
+        // An event and a span every 10 seconds for 100 minutes.
+        for (let i = 0; i < 600; i++) {
+          started.track("cart.updated", { items: i });
+          started.tracer()!.startSpan("checkout").end();
+          await started.flush();
+          vi.setSystemTime(Date.now() + 10_000);
+        }
+        expect(at).toEqual([0, 60, 180, 420, 900, 1860, 3660, 5460]);
+        expect(posts.filter((post) => post.url === TRACES)).toHaveLength(600);
+        expect(await listByToken(OUTBOX_STORE, "tok")).toHaveLength(0);
+      } finally {
+        await started.shutdown();
+      }
+    });
+
+    it("does not post what waits in the outbox to a paused endpoint, and does not delete it", async () => {
+      answer = () => new Response(null, { status: 503, headers: { "Retry-After": "60" } });
+      const started = client();
+      started.start();
+      try {
+        // Three batches the server could not take wait on the device.
+        for (let i = 1; i <= 3; i++) {
+          started.track("cart.updated", { items: i });
+          await started.flush();
+          await vi.waitFor(async () => expect(await listByToken(OUTBOX_STORE, "tok")).toHaveLength(i));
+        }
+        posts = [];
+        answer = (post) => new Response(null, { status: post.url === LOGS ? 401 : 200 });
+        const stored = async () => (await listByToken(OUTBOX_STORE, "tok")).map((batch) => batch.attempts);
+
+        // The first is refused and deleted, as before; the two behind it stay, unsent and uncounted.
+        await outboxOf(started).drain();
+        expect(posts.map((post) => post.url)).toEqual([LOGS]);
+        expect(await stored()).toEqual([0, 0]);
+
+        // During the pause neither the outbox nor the exporter asks the server, and a new batch is not stored.
+        vi.setSystemTime(Date.now() + 59_999);
+        started.track("cart.updated", { items: 4 });
+        await started.flush();
+        await outboxOf(started).drain();
+        expect(posts.map((post) => post.url)).toEqual([LOGS]);
+        expect(await stored()).toEqual([0, 0]);
+
+        // After it the server takes them.
+        vi.setSystemTime(Date.now() + 1);
+        answer = () => new Response(null, { status: 200 });
+        await outboxOf(started).drain();
+        expect(posts.map((post) => post.url)).toEqual([LOGS, LOGS, LOGS]);
+        expect(await stored()).toEqual([]);
+      } finally {
+        await started.shutdown();
+      }
+    });
   });
 });

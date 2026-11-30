@@ -1,7 +1,8 @@
 import type { StoredBatch } from "./idb.js";
 import { deleteIds, listByToken, OUTBOX_STORE, putAll } from "./idb.js";
 
-export type SendResult = "sent" | "retry" | "drop";
+/** `paused`: the endpoint is paused after it refused the token or the address, and nothing was posted. */
+export type SendResult = "sent" | "retry" | "drop" | "paused";
 
 const MAX_ATTEMPTS = 8;
 const MAX_AGE_MS = 24 * 60 * 60 * 1000;
@@ -13,7 +14,9 @@ const MAX_CHARS = 8 * 1024 * 1024;
  * OTLP batches that could not be sent: offline, a server error, or more than
  * the browser lets leave during unload. They wait in IndexedDB and the next
  * page of the app, any tab, sends them. A Web Lock keeps two tabs from
- * sending the same batch.
+ * sending the same batch. A batch whose endpoint is paused stays as it is,
+ * unsent and with no attempt counted, and the outbox looks again in five
+ * minutes; the batch the server refused is deleted, as any it refuses.
  */
 export class Outbox {
   private draining: Promise<void> | null = null;
@@ -111,9 +114,15 @@ export class Outbox {
       stale.map((b) => b.id!),
     );
     const staleIds = new Set(stale.map((b) => b.id));
+    let paused = false;
     for (const batch of batches) {
       if (staleIds.has(batch.id)) continue;
       const result = await this.send(batch.kind, batch.body);
+      if (result === "paused") {
+        // The batches of another endpoint behind it are still sent.
+        paused = true;
+        continue;
+      }
       if (result === "retry") {
         await putAll(OUTBOX_STORE, [
           { ...batch, attempts: batch.attempts + 1 },
@@ -123,5 +132,6 @@ export class Outbox {
       }
       await deleteIds(OUTBOX_STORE, [batch.id!]);
     }
+    if (paused) this.schedule(300_000);
   }
 }

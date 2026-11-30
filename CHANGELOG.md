@@ -66,7 +66,8 @@ All ten workspace packages move to 2.1.0 together, as the repo releases them: th
   most 192 px. A replay segment holds at most 128 KiB (131,072 characters) of copies: a segment that would go over
   it loses its copies and keeps the URL references (`src`, `srcset`, `poster`, SVG `href`), so it replays exactly as
   under `"wifi"`, and the next segment starts with its own allowance. `"always"` never shows fewer pictures than
-  `"wifi"`. Session events carry `traceway.replay.images` and `traceway.replay.image_bytes`.
+  `"wifi"`. The 4 MiB count the copies a session's uploads have carried. Session events carry
+  `traceway.replay.images` and `traceway.replay.image_bytes`.
 - `replayImages` (`"off" | "wifi" | "always"`, `TracewayImagePolicy`, default `"always"`; in the React, Vue, Svelte
   and jQuery options too) is the ceiling of `replay.images`, as on the mobile SDKs: the lower of the two applies
   (`off` < `wifi` < `always`), so no Data Collection rule can put pictures into the replay that the code ruled out.
@@ -164,6 +165,12 @@ All ten workspace packages move to 2.1.0 together, as the repo releases them: th
 - A string in `propagateTraceHeaderCorsUrls` matches every URL that starts with it, as `propagateTraceHeaderUrls`
   does on the mobile SDKs; in 2.0 it had to equal the whole request URL, so `"https://api.example.com"` matched
   nothing. A `RegExp` works as before. An empty string matches nothing.
+- A string in `propagateTraceHeaderCorsUrls` that names a host (`"https://api.example.com"`) matches that host
+  only, in the browser and in React Native: after it the URL ends or goes on with `/`, `?` or `#`, or with a port
+  when the entry names none. As a bare prefix it also matched `https://api.example.com.other.net/` and
+  `https://api.example.com@other.host/`, and those hosts were sent the `traceparent` header. The scheme and the
+  host compare without regard to case, the rest of the entry exactly. The pattern is `traceHeaderUrlPattern` in
+  `@tracewayapp/core`.
 - `console.error(err)` and other console calls with an Error are recorded with its name, message and stack (at most
   4,096 characters of it), not as `{}`.
 - The SDK's own uploads are no longer traced as requests of the app when `baseUrl` is written with capital letters
@@ -211,6 +218,16 @@ Uploads:
   transport of its own for this, with the keepalive rules, timeout and retries of the one it replaces.
 - A batch the server refuses (a 4xx other than 408 and 429) is sent once. It used to be kept and sent a second time
   by the outbox, for every batch while a token was revoked.
+- A server that refuses the token or the address (a 401, 403 or 404) is not asked again with every batch. The
+  endpoint that refused (logs, traces, metrics and replay each on their own) gets no request for one minute, then
+  one upload is tried; each further refusal doubles the pause, up to 30 minutes, and the first upload the server
+  takes ends it. What would have been sent during a pause is dropped as a refused batch is, a closing page's
+  keepalive requests included; what waits in IndexedDB or `localStorage` is not sent during a pause and not deleted
+  by it. A page with a wrong or revoked token used to post every batch of logs and spans, every metrics flush and
+  every replay segment and have it refused, for as long as it stayed open, and the outbox posted and deleted each
+  batch it held; a metrics upload answered with a 404 also sent the payloads that waited for their one retry, and
+  forgot them. A 400, 413 or 422 still drops that batch only. With `debug: true` the refusal is logged once. The
+  pause is kept in memory: the next page load asks again.
 - `setAttribute` and `setAttributes` with the value an attribute already has send nothing. Every call used to send
   a session record of about 3 KB and ask for the remote config two seconds later, so a call in a render path did so
   on every render.
@@ -274,6 +291,13 @@ Fixes:
   one within a second was suppressed as a repeat of the first.
 - `init()` that fails for the same reason again (no token: a provider that mounts again, a call in a render path)
   warns once, not on every call; also in `@tracewayapp/react-native`.
+- `replay.images: "always"`: a session's 4 MiB of picture copies count what its uploads have carried. A copy was
+  counted when it was made, so a session that buffers (nothing uploaded until an error) spent the 4 MiB on
+  snapshots that never left the device: after about twenty minutes of pages with pictures, an exception's clip
+  had none, and `traceway.replay.image_bytes` reported bytes that were never sent. A segment's copies now count
+  when the segment is taken for upload; one the buffer lets go of counts nothing. A copy is added while the
+  uploaded total, what its segment already holds and the copy fit in 4 MiB, so a streaming session ends within one
+  segment (128 KiB) of where it did.
 
 ### React Native (`@tracewayapp/react-native`): OpenTelemetry from JavaScript, session replay from the native SDKs
 
@@ -327,11 +351,21 @@ Fixes:
   the SDK's OpenTelemetry jars and React Native's `jspecify` both carry. An app without Expo sets both by hand.
 - **Requirements**: React Native 0.76 or later; the app has to be rebuilt (`pod install`; a development build for
   Expo). Remote collection settings need a Traceway server that serves them to React Native projects.
-- **Uploads**: a request that is not answered within 30 seconds counts as failed and is retried like any other
-  (after 5, 30 and 120 seconds). A connection that died without a reset used to leave the request pending for
+- **Uploads**: a request that is not answered within 30 seconds counts as failed and is tried again like one that
+  found no connection. A connection that died without a reset used to leave the request pending for
   good: nothing more was sent until the app restarted, and `flush()` and `shutdown()` never resolved. A flush (the
   app going to the background or coming back, `flush()`) that tries a waiting batch before its retry is due no
   longer uses up one of its retries: a few switches without a connection used to drop a report within seconds.
+- **Uploads without a connection**: an upload that got no answer (no connection, or none within 30 seconds) is
+  tried again after 5 seconds, then 10, 20 and so on up to every 5 minutes, and stays queued until the server
+  answers or the queue's bounds (50 requests, 4 MiB, the oldest first) push it out. It used to be dropped after
+  three retries, 155 seconds without a connection: a report from a phone in a tunnel was lost. An upload the server
+  answered with a 429 or 5xx is still retried after 5, 30 and 120 seconds and then dropped.
+- **A refused token**: after a 401, 403 or 404 the sender of that signal pauses: what it has queued is dropped,
+  and for one minute it takes nothing and makes no request. The request after the pause shows whether the server
+  takes them again; each further refusal doubles the pause, up to 30 minutes, and a 2xx ends it. An app with a
+  wrong or revoked token used to post every batch and have it refused, for as long as it ran. A 400, 413 or 422
+  still drops that batch only. With `debug: true` the refusal is logged once.
 - A trigger whose `emit` action emits the event the trigger itself matches stops after four rounds, as in the
   browser. It recursed until the stack overflowed: one tracked event became several hundred records, each with a
   write to native storage.
@@ -364,6 +398,8 @@ Fixes:
   `baseUrl` next to `token` and `apiUrl`; `normalizeBaseUrl`, `DEFAULT_BASE_URL` and `startOptions` are new.
   `resolveEndpoints()` defaults to Traceway Cloud.
 - `guarded`, `debugLog` and `setupWarning`: the one guard of the browser SDK and its two kinds of log line.
+- `RefusalGate` and `RefusalGates`: the pause of an endpoint whose server refused the token or the address (401,
+  403, 404), one gate per endpoint URL: 1 minute, doubling with each refusal in a row up to 30, ended by a 2xx.
 
 ### Source map upload (`@tracewayapp/sourcemap-upload`)
 

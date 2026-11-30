@@ -9,7 +9,10 @@ import { OtlpRefused } from "../transport/otlp-fetch.js";
 import { logsToJson, spansToJson } from "./otlp-json.js";
 import type { Outbox } from "./outbox.js";
 
-/** Hands a batch the OTLP exporter gave up on to the outbox instead of dropping it, unless the server refused it. */
+/**
+ * Hands a batch the OTLP exporter gave up on to the outbox instead of dropping it, unless the server refused it or
+ * its endpoint is paused after a refusal.
+ */
 export class PersistingLogExporter implements LogRecordExporter {
   constructor(
     private readonly inner: LogRecordExporter,
@@ -30,7 +33,7 @@ export class PersistingLogExporter implements LogRecordExporter {
       const outbox = this.outbox();
       if (
         result.code !== ExportResultCode.SUCCESS &&
-        // What the server refused it would refuse again.
+        // What the server refused it would refuse again, and a paused endpoint keeps nothing for later.
         !(result.error instanceof OtlpRefused) &&
         outbox &&
         records.length > 0

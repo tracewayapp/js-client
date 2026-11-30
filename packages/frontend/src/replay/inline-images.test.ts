@@ -221,7 +221,9 @@ describe("ImageInliner", () => {
     expect(loadCors).toHaveBeenCalledWith("https://cdn.other.test/photo.jpg", "no-referrer");
     await vi.waitFor(() => expect(foreign.node.attributes.rr_dataURL).toMatch(/^data:image\/jpeg;base64,/));
     expect(drawn).toEqual([{ width: 150, height: 100, type: "image/jpeg", quality: 0.45 }]);
-    expect(inliner.bytes).toBe(String(foreign.node.attributes.rr_dataURL).length);
+    // The copy is in the segment; the session is charged for it when the segment is uploaded.
+    expect(segment.unsent()).toBe(String(foreign.node.attributes.rr_dataURL).length);
+    expect(inliner.bytes).toBe(0);
     expect(foreign.node.attributes.src).toBe("https://cdn.other.test/photo.jpg");
     // The page's own image is not touched: no crossOrigin, which would load it again and break it without CORS.
     expect(foreign.img.hasAttribute("crossorigin")).toBe(false);
@@ -271,6 +273,7 @@ describe("ImageInliner", () => {
     arrive(loadedCopy(200, 200));
     await tick();
     expect(foreign.node.attributes.rr_dataURL).toBeUndefined();
+    expect(first.unsent()).toBe(0);
     expect(inliner.bytes).toBe(0);
     inliner.inline(snapshot([foreign]), true, new ReplaySegmentImages());
     expect(foreign.node.attributes.rr_dataURL).toMatch(/^data:image\/jpeg;base64,/);
@@ -379,18 +382,43 @@ describe("ImageInliner", () => {
     expect(first.node.attributes.rr_dataURL).toBe("data:image/png,new-session");
   });
 
-  it("keeps previously exposed bytes charged when a later update drops the segment's copies", () => {
+  it("charges a segment's copies when it is uploaded, once, and never those dropped before any upload (js-f4)", () => {
     const segment = new ReplaySegmentImages();
     const image: Record<string, unknown> = {src: "/avatar"};
     const encoded = "data:image/jpeg;base64,".padEnd(64 * 1024, "A");
-    expect(segment.add(image, encoded)).toBe(encoded.length);
-    segment.expose();
-    expect(segment.add(image, encoded)).toBe(encoded.length);
-    expect(segment.add(image, encoded)).toBe(-encoded.length);
+    segment.add(image, encoded);
+    expect(segment.unsent()).toBe(encoded.length);
+    // An error's clip takes the segment as it stands: the session is charged for the one copy, once.
+    expect(segment.expose()).toBe(encoded.length);
+    expect(segment.expose()).toBe(0);
+    segment.add(image, encoded);
+    expect(segment.unsent()).toBe(encoded.length);
+    // A third copy is over the segment's 128 KiB: its copies go. The second was never uploaded and is not charged.
+    segment.add(image, encoded);
     expect(image).toEqual({src: "/avatar"});
+    expect(segment.unsent()).toBe(0);
+    expect(segment.expose()).toBe(0);
     const changed: Record<string, unknown> = { src: "/new-avatar" };
-    expect(segment.add(changed, encoded)).toBe(0);
+    segment.add(changed, encoded);
     expect(changed).toEqual({ src: "/new-avatar" });
+    expect(segment.expose()).toBe(0);
+  });
+
+  it("leaves room in the session's 4 MiB for what the segment holds and no upload has carried yet (js-f4)", () => {
+    urlLength = () => 60_000;
+    const pictures = [picture([300, 300]), picture([300, 300]), picture([300, 300])];
+    const inliner = setup(pictures);
+    // Earlier uploads carried all but 150,000 characters of the allowance.
+    inliner.bytes = MAX_SESSION_IMAGE_BYTES - 150_000;
+    const segment = new ReplaySegmentImages();
+    inliner.inline(snapshot(pictures), true, segment);
+    expect(pictures.map((p) => typeof p.node.attributes.rr_dataURL)).toEqual(["string", "string", "undefined"]);
+    expect(pictures[2]!.node.attributes.src).toBe(pictures[2]!.img.getAttribute("src"));
+    expect(segment.unsent()).toBe(120_000);
+    // Making the copies charged nothing; uploading the segment does.
+    expect(inliner.bytes).toBe(MAX_SESSION_IMAGE_BYTES - 150_000);
+    inliner.bytes += segment.expose();
+    expect(inliner.bytes).toBe(MAX_SESSION_IMAGE_BYTES - 30_000);
   });
 
   it.each([
@@ -424,7 +452,8 @@ describe("ImageInliner", () => {
     inliner.inline(event, true, segment);
     expect(pictures.map((p) => typeof p.node.attributes.rr_dataURL)).toEqual(Array(3).fill(kept ? "string" : "undefined"));
     expect(foreign.node.attributes.rr_dataURL).toBeUndefined();
-    expect(inliner.bytes).toBe(kept ? 131_072 : 0);
+    expect(segment.unsent()).toBe(kept ? 131_072 : 0);
+    expect(inliner.bytes).toBe(0);
     expect(urls([...all.map((p) => p.node), ...others])).toEqual(before);
 
     // A picture that arrives later in the same segment keeps its URL and gets no copy.
@@ -598,7 +627,8 @@ describe("ImageInliner off the main thread (capture pacing)", () => {
     expect(own.node.attributes.rr_dataURL).toBe("data:image/jpeg;base64,BBBB");
     expect(off.picture).toHaveBeenCalledWith(own.img, 150, 100, { maxPngSide: 192, maxBytes: 48 * 1024, quality: 0.45 });
     expect(drawn).toEqual([]);
-    expect(copies.bytes).toBe("data:image/jpeg;base64,BBBB".length);
+    expect(segment.unsent()).toBe("data:image/jpeg;base64,BBBB".length);
+    expect(copies.bytes).toBe(0);
     // The next snapshot takes the copy it has.
     copies.inline(snapshot([own]), true, new ReplaySegmentImages());
     expect(off.picture).toHaveBeenCalledTimes(1);

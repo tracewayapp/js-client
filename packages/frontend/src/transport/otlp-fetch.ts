@@ -1,3 +1,4 @@
+import type { RefusalGate } from "@tracewayapp/core";
 import { gzipStream } from "../replay/off-thread.js";
 
 /** A smaller body is sent as it is. */
@@ -79,7 +80,10 @@ export class BodyEncoder {
   }
 }
 
-/** The server refused the batch for good (a 4xx other than 408 and 429): it is not kept to be sent again. */
+/**
+ * The server refused the batch for good (a 4xx other than 408 and 429), or its endpoint is paused after a refusal of
+ * the token or the address: it is not kept to be sent again.
+ */
 export class OtlpRefused extends Error {}
 
 /** What the OTLP exporters of `@opentelemetry/otlp-exporter-base` expect of their transport. */
@@ -97,13 +101,17 @@ let keepaliveRequests = 0;
 /**
  * The transport of the SDK's OTLP exporters: `fetch` with keepalive, a timeout and a few retries, as the exporters'
  * own, which it replaces to gzip the body (`encoder`; null for another provider's endpoint, which may not allow
- * the `Content-Encoding` header across origins).
+ * the `Content-Encoding` header across origins). After a 401, 403 or 404 (a wrong or revoked token, a wrong
+ * address) the endpoint is paused (`gate`): until the pause is over a batch is given back as refused without a
+ * request, a closing page's included. A page with a bad token asked the server again with every batch.
  */
 export class OtlpFetchTransport {
   constructor(
     private readonly url: string,
     private readonly headers: Record<string, string>,
     private readonly encoder: BodyEncoder | null,
+    /** The pause of this endpoint, shared with whatever else posts to it. */
+    private readonly gate?: RefusalGate,
   ) {}
 
   async send(data: Uint8Array, timeoutMillis: number): Promise<Sent> {
@@ -124,6 +132,8 @@ export class OtlpFetchTransport {
   }
 
   private async post(body: Uint8Array, gzip: boolean, timeoutMillis: number): Promise<Sent> {
+    // Asked before every attempt: the endpoint may have been paused while this batch waited for another try.
+    if (this.gate?.paused()) return { status: "failure", error: new OtlpRefused() };
     const keepalive =
       keepaliveBytes + body.byteLength <= MAX_KEEPALIVE_BYTES &&
       keepaliveRequests < MAX_KEEPALIVE_REQUESTS;
@@ -144,6 +154,7 @@ export class OtlpFetchTransport {
         signal: controller.signal,
       });
       const status = response.status;
+      this.gate?.answered(status);
       if (response.ok) return { status: "success" };
       if ([429, 502, 503, 504].includes(status)) {
         const after = Number(response.headers.get("Retry-After"));

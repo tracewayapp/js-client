@@ -43,6 +43,7 @@ import {
   setupWarning,
   SEVERITIES,
   startOptions,
+  traceHeaderUrlPattern,
   TriggerEngine,
   unitHash,
   uuidToBytes,
@@ -231,8 +232,9 @@ export interface TracewayReactNativeOptions {
   /** Also report every response with status 500 or more as a message issue. */
   captureHttpServerErrors?: boolean;
   /**
-   * The URLs whose requests carry the W3C `traceparent` header: a string names the URLs that start with it, a
-   * RegExp those it matches. React Native has no origin of its own, so no URL gets the header unless named here.
+   * The URLs whose requests carry the W3C `traceparent` header: a string names the URLs that start with it, and
+   * one that names a host (`"https://api.example.com"`) that host only, on any port unless it names one; a RegExp
+   * names those it matches. React Native has no origin of its own, so no URL gets the header unless named here.
    */
   propagateTraceHeaderCorsUrls?: Array<string | RegExp>;
   /** `false`: never ask the server for collection settings. */
@@ -1830,8 +1832,7 @@ function propagationPatterns(options: TracewayReactNativeOptions): RegExp[] {
   const urls = options.propagateTraceHeaderCorsUrls;
   for (const url of Array.isArray(urls) ? urls : []) {
     if (url instanceof RegExp) patterns.push(url);
-    else if (typeof url === "string" && url)
-      patterns.push(new RegExp(`^${escapeRegExp(url)}`, "i"));
+    else if (typeof url === "string" && url) patterns.push(traceHeaderUrlPattern(url));
   }
   const hosts = options.distributedTraceHosts;
   if (Array.isArray(hosts) && hosts.length > 0) {

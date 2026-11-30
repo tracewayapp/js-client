@@ -55,6 +55,8 @@ export interface SessionRecorderOptions {
     events: eventWithTime[];
     startedAt: string;
     endedAt: string;
+    /** To call once the segment was taken for upload: its pictures count for the session from then on. */
+    markExposed: () => void;
   }) => void;
   /**
    * Fires once per rrweb event. Used by the lifecycle layer as the activity
@@ -162,7 +164,6 @@ export class SessionRecorder {
     markExposed: () => void;
   } | null {
     if (this.current.events.length === 0) return null;
-    const images = this.current.images;
     this.current.images.completeLayout();
     const lastTs =
       this.current.events[this.current.events.length - 1]!.timestamp;
@@ -170,7 +171,14 @@ export class SessionRecorder {
       events: this.current.events.slice(),
       startedAt: this.current.startedAt,
       endedAt: new Date(lastTs).toISOString(),
-      markExposed: () => images.expose(),
+      markExposed: this.exposes(this.current),
+    };
+  }
+
+  /** The session is charged for the pictures of `segment` that no upload carried before. */
+  private exposes(segment: Segment): () => void {
+    return () => {
+      this.images.bytes += segment.images.expose();
     };
   }
 
@@ -213,6 +221,7 @@ export class SessionRecorder {
           events: completed.events,
           startedAt: completed.startedAt,
           endedAt: new Date(lastTs).toISOString(),
+          markExposed: this.exposes(completed),
         }),
       );
     }
@@ -245,6 +254,7 @@ export class SessionRecorder {
     events: eventWithTime[];
     startedAt: string;
     endedAt: string;
+    markExposed: () => void;
   } | null {
     if (this.current.events.length === 0) return null;
     this.current.images.completeLayout();
@@ -254,6 +264,7 @@ export class SessionRecorder {
       events: completed.events,
       startedAt: completed.startedAt,
       endedAt: new Date(lastTs).toISOString(),
+      markExposed: this.exposes(completed),
     };
   }
 

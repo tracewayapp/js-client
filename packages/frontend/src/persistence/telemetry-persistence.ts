@@ -132,6 +132,7 @@ export class TelemetryPersistence {
     this.track(this.restored ? save() : this.ready.then(save));
   }
 
+  /** Kept for the outbox only when it may be sent again: not what the server refused, or a paused endpoint drops. */
   sendStored(batch: Pick<StoredBatch, "kind" | "body">): void {
     this.track(
       this.send(batch.kind, batch.body).then(async (result) => {

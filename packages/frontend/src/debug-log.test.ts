@@ -145,6 +145,28 @@ describe("debug: true (JS2-15)", () => {
     ]);
   });
 
+  it("says once that an endpoint refuses the token or the address, and that uploads to it pause", async () => {
+    const server = vi.fn(async (url: string) => new Response(null, { status: String(url).endsWith("/v1/logs") ? 401 : 200 }));
+    vi.stubGlobal("fetch", server);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      init(options({ logExporter: undefined, sessions: false }));
+      lines.length = 0;
+      // Eight refusals: the first, and the one after each pause.
+      for (let i = 0; i < 8; i++) {
+        captureMessage(`message ${i}`);
+        await flush();
+        vi.setSystemTime(Date.now() + 30 * 60_000);
+      }
+      expect(server.mock.calls.filter(([url]) => String(url).endsWith("/v1/logs"))).toHaveLength(8);
+      expect(texts()).toEqual([
+        "Traceway: https://traceway.test/api/otel/v1/logs answered 401: the token or the address is refused. Uploads to it pause, for a minute at first and up to 30 minutes while it keeps refusing",
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("is silent without debug", () => {
     init(options({ debug: false, ignoreErrors: ["x"] }));
     captureException(new Error("x"));

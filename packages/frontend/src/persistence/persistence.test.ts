@@ -74,6 +74,43 @@ describe("Outbox", () => {
   });
 });
 
+describe("Outbox and a paused endpoint (backoff)", () => {
+  it("leaves the batches of a paused endpoint as they are, sends the others, and looks again in five minutes", async () => {
+    const sent: string[] = [];
+    let logsPaused = true;
+    const outbox = new Outbox("tok", async (kind, body) => {
+      if (kind === "logs" && logsPaused) return "paused";
+      sent.push(body);
+      return "sent";
+    });
+    await outbox.add("logs", '{"resourceLogs":[1]}');
+    await outbox.add("traces", '{"resourceSpans":[2]}');
+    await outbox.add("logs", '{"resourceLogs":[3]}');
+    const stored = async () => (await listByToken(OUTBOX_STORE, "tok")).map((b) => [b.body, b.attempts]);
+
+    const timers = vi.spyOn(globalThis, "setTimeout");
+    outbox.start();
+    try {
+      for (let i = 0; i < 3; i++) await outbox.drain();
+      expect(sent).toEqual(['{"resourceSpans":[2]}']);
+      // Not sent, not deleted, and no attempt counted: eight of those would delete a batch.
+      expect(await stored()).toEqual([
+        ['{"resourceLogs":[1]}', 0],
+        ['{"resourceLogs":[3]}', 0],
+      ]);
+      expect(timers.mock.calls.filter(([, delay]) => delay === 300_000)).toHaveLength(3);
+
+      logsPaused = false;
+      await outbox.drain();
+      expect(sent).toEqual(['{"resourceSpans":[2]}', '{"resourceLogs":[1]}', '{"resourceLogs":[3]}']);
+      expect(await stored()).toEqual([]);
+    } finally {
+      outbox.stop();
+      timers.mockRestore();
+    }
+  });
+});
+
 describe("Outbox size", () => {
   it("keeps at most 8 MiB of batches, the newest: the oldest are dropped unsent", async () => {
     const sent: string[] = [];

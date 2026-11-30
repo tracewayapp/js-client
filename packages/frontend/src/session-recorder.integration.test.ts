@@ -416,6 +416,9 @@ describe("replay.images with the real recorder (§14.5)", () => {
     const images = () => serializedElements(recorder!.getClipEvents()).filter(n => n.tagName === "img");
     const copies = () => images().filter(n => n.attributes.rr_dataURL);
     expect(copies()).toHaveLength(2);
+    // The session is charged for them once the segment is uploaded, not before.
+    expect(recorder.images.bytes).toBe(0);
+    recorder.peekCurrent()!.markExposed();
     expect(recorder.images.bytes).toBe(128 * 1024);
     // A picture the page adds later keeps its URL: copies go into snapshots only.
     document.body.append(photo());
@@ -431,6 +434,7 @@ describe("replay.images with the real recorder (§14.5)", () => {
     expect(exported).toContain("Order details");
     expect(exported).not.toContain(thumbnail.slice(0, 80));
     expect(copies()).toEqual([]);
+    recorder.peekCurrent()!.markExposed();
     expect(recorder.images.bytes).toBe(0);
     // What "wifi" records of the same page.
     expect(images().filter(n => n.attributes.src === "https://app.test/avatar.jpg")).toHaveLength(3);
@@ -515,7 +519,10 @@ describe("replay.images with the real recorder (§14.5)", () => {
         expect(img.hasAttribute("crossorigin")).toBe(false);
         expect(img.getAttribute("src")).toMatch(/^https:\/\/app\.test\//);
       }
-      expect(recorder.images.bytes).toBe(5 * "data:image/jpeg;base64,AAAA".length);
+      // The first segment's two copies were never uploaded: only the three of the segment that is count.
+      expect(recorder.images.bytes).toBe(0);
+      recorder.peekCurrent()!.markExposed();
+      expect(recorder.images.bytes).toBe(3 * "data:image/jpeg;base64,AAAA".length);
     } finally {
       vi.restoreAllMocks();
     }

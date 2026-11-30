@@ -882,6 +882,124 @@ describe("device metrics", () => {
   });
 });
 
+describe("a metrics endpoint that refuses the token or the address (backoff)", () => {
+  const LOGS_URL = "https://traceway.test/api/otel/v1/logs";
+  /** The seconds since `began` at which each metrics upload left. */
+  let at: number[];
+  let began: number;
+
+  /** The server answers the metrics uploads with `statuses`, in order, and takes everything else. */
+  function answers(statuses: number[]): void {
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url !== METRICS_URL) return new Response("{}", { status: 200 });
+      at.push((Date.now() - began) / 1000);
+      return new Response("{}", { status: statuses[Math.min(at.length, statuses.length) - 1]! });
+    });
+  }
+
+  /** A long task and an upload every 10 seconds. */
+  async function record(uploads: number): Promise<void> {
+    for (let i = 0; i < uploads; i++) {
+      longFrame(100);
+      await client.flush();
+      vi.setSystemTime(Date.now() + 10_000);
+    }
+  }
+
+  beforeEach(() => {
+    // Only the clock is the test's: the client's own timers run as they are.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    at = [];
+    began = Date.now();
+  });
+  afterEach(() => vi.useRealTimers());
+
+  it.each([401, 403, 404])("that answers %i is asked again after 1 minute, then 2, 4, 8, 16, 30 and 30", async (refusal) => {
+    answers([refusal]);
+    start();
+    await record(600);
+    expect(at).toEqual([0, 60, 180, 420, 900, 1860, 3660, 5460]);
+    expect(pendingStored()).toHaveLength(0);
+  });
+
+  it("a 2xx after a pause ends the backoff: the next refusal pauses for one minute again", async () => {
+    answers([401, 401, 200, 200, 401, 401]);
+    start();
+    await record(27);
+    expect(at).toEqual([0, 60, 180, 190, 200, 260]);
+  });
+
+  it.each([400, 413, 422])("a %i drops that payload only: the next one is sent", async (refusal) => {
+    answers([refusal]);
+    start();
+    await record(3);
+    expect(at).toEqual([0, 10, 20]);
+  });
+
+  it("a 404 is not an upload that worked: the payload that waits for its one retry is neither sent nor forgotten", async () => {
+    answers([503, 404]);
+    start();
+    await record(1);
+    await settle();
+    expect(pendingStored()).toHaveLength(1);
+    const [waiting] = pendingStored();
+    await record(1);
+    await settle();
+    expect(at).toEqual([0, 10]);
+    expect(pendingStored().map((entry) => entry.id)).toEqual([waiting.id]);
+
+    // The next page starts without a pause, and the stored payload gets its retry.
+    await client.shutdown();
+    at = [];
+    answers([200]);
+    start();
+    await settle();
+    const resent = payloads().filter((p) => p.resource["traceway.retry"]);
+    expect(resent.map((p) => p.resource["traceway.batch_id"])).toEqual([waiting.id]);
+    expect(pendingStored()).toHaveLength(0);
+  });
+
+  it("a hidden page sends a paused endpoint no keepalive request and stores nothing for it", async () => {
+    answers([401]);
+    start();
+    await record(1);
+    longFrame(100);
+    hide();
+    await settle();
+    expect(at).toEqual([0]);
+    expect(pendingStored()).toHaveLength(0);
+  });
+
+  it("pauses on its own: logs go on while metrics are refused, and metrics while logs are", async () => {
+    answers([401]);
+    start({ logExporter: undefined, sessions: false });
+    const logs = () => fetchMock.mock.calls.filter(([url]) => url === LOGS_URL).length;
+    await record(1);
+    for (let i = 0; i < 3; i++) {
+      client.captureMessage(`message ${i}`);
+      await client.flush();
+      expect(logs()).toBe(i + 1);
+    }
+    expect(at).toEqual([0]);
+    await client.shutdown();
+
+    at = [];
+    began = Date.now();
+    fetchMock.mockClear();
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url === METRICS_URL) at.push((Date.now() - began) / 1000);
+      return new Response("{}", { status: url === LOGS_URL ? 401 : 200 });
+    });
+    start({ logExporter: undefined, sessions: false });
+    for (let i = 0; i < 3; i++) {
+      client.captureMessage(`message ${i}`);
+      await record(1);
+    }
+    expect(logs()).toBe(1);
+    expect(at).toEqual([0, 10, 20]);
+  });
+});
+
 describe("route names read from the app's router", () => {
   const shop = () =>
     createBrowserRouter([

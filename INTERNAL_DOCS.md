@@ -161,7 +161,7 @@ events only when a rule, trigger or capture asks.
 - Upload: one `fetch` to `/api/otel/v1/metrics` per flush, `keepalive` when the page is hidden or unloading, never
   through the outbox. One bounded retry (`otel/metrics-pending.ts`, localStorage key
   `traceway:metrics:pending:<token>`, 3 payloads, 64 KB, 24 h, oldest dropped first): a hidden-page payload is stored
-  before it is sent and removed when the answer is a 2xx or a permanent 4xx (400, 401, 403, 413, 422), since a page
+  before it is sent and removed when the answer is a 2xx or a permanent 4xx (400, 401, 403, 404, 413, 422), since a page
   that dies never sees the answer; any other payload is stored only after a known failure (no answer, 429, 5xx).
   Stored payloads are resent once, at `start()` and after an interval flush that worked, with `traceway.retry: true`
   and a new `traceway.sent_at` (data point times unchanged), and are removed before the resend whatever its result.
@@ -319,6 +319,19 @@ Locks serialize drains between tabs. Pruning on drain retains at most 200 batche
 most 24 hours old, below 8 attempts. A batch the server refused (a 4xx other than 408 and 429, `OtlpRefused`) never
 enters it.
 
+A 401, 403 or 404 pauses the endpoint that answered it (`RefusalGate` of `@tracewayapp/core`; the client keeps one
+per URL in `gates`, so the exporter's transport and the outbox share the pause of the endpoint both post to): 1
+minute, doubling with each further refusal in a row up to 30 minutes; a 2xx ends the doubling, and any other answer
+or none changes nothing. A refusal that arrives during a pause answers a request sent before it and does not
+lengthen it. During a pause `OtlpFetchTransport` gives a batch back as `OtlpRefused` without a request, so it never
+enters the outbox; `sendOtlpJson` answers `paused`, on which the outbox leaves the batch as it is (no attempt
+counted), goes on with the batches of other endpoints and looks again after 5 minutes, and a batch flushed from the
+buffer is dropped; the metrics recorder drops what a flush collected without storing it and leaves its stored
+payloads where they are; `RecordingsTransport` counts the batches queued behind the refused one, and each later
+one, as failed. None of them makes a keepalive request to a paused endpoint. The batch the server refused is
+dropped as before, also when it came from the outbox. The pauses are in memory: a new page starts without one. With
+`debug` the refusal is logged once per endpoint and status.
+
 The OTLP exporters send through `OtlpFetchTransport` (`transport/otlp-fetch.ts`), which takes the place of the
 exporters' own transport (`sending()` in `client.ts` swaps it behind the exporter's private delegate, and a unit
 test fails if an OpenTelemetry upgrade changes that shape). It gzips bodies of 1 KB and more with the browser's
@@ -363,7 +376,7 @@ text node, so both `maskEvent` and the image sanitiser tell it by its parent. `r
 (`inlineImages` stays off); `always` runs `ImageInliner` (`replay/inline-images.ts`) on full snapshots, which sets
 rrweb's `rr_dataURL` on serialized `<img>` nodes from an offscreen canvas (displayed size; alpha
 scanned at every size, PNG ≤ 192 px with alpha, never JPEG, else JPEG 0.45 ≤ 384 px; ≤ 48 KiB after one half-size
-retry, LRU of 128, 4 MiB per session kept in
+retry, LRU of 128, 4 MiB per session, counted when a segment is taken for upload and kept in
 sessionStorage across pages, 16 ms per event) and never touches the page's elements. A picture that taints the
 canvas (another origin, loaded without `crossorigin`) is loaded again by `loadWithCors`: an `Image` of the SDK's own
 with `crossOrigin = "anonymous"`, the page image's `referrerPolicy` and `fetchpriority=low`, at most 16 at a time.
@@ -423,8 +436,11 @@ at import time.
   is in the background; in the foreground the 30 s check counts as activity.
 - `otel/transport.ts`: OTLP/HTTP JSON over `fetch`, gzipped (with fflate on iOS; on Android React Native's networking
   compresses a text body that says `Content-Encoding: gzip` and takes that header off a binary one, so there it is
-  handed the text), one request at a time per endpoint, retried
-  after 5/30/120 s, 50 requests kept in memory. There is no outbox on disk.
+  handed the text), one request at a time per endpoint. No answer (no connection, none within 30 s): tried again
+  after 5 s doubling to 5 min, never dropped for it. A 429 or 5xx: retried after 5/30/120 s, then dropped. A
+  401, 403 or 404: the queue is dropped and the sender takes nothing for 1 min, doubling to 30 min with each
+  further refusal; a 2xx ends it (each of the three senders on its own). 50 requests and 4 MiB kept in memory.
+  There is no outbox on disk.
 - `otel/binary-fetch.ts`: the OpAMP exchange over `XMLHttpRequest` with `responseType = "arraybuffer"`, because
   `Response.arrayBuffer()` is not there on every React Native version.
 - `metrics/metrics-recorder.ts`: `core`'s `MetricAggregator` and `encodeMetrics` with the mobile metric names
