@@ -164,6 +164,12 @@ All ten workspace packages move to 2.1.0 together, as the repo releases them: th
 - A string in `propagateTraceHeaderCorsUrls` matches every URL that starts with it, as `propagateTraceHeaderUrls`
   does on the mobile SDKs; in 2.0 it had to equal the whole request URL, so `"https://api.example.com"` matched
   nothing. A `RegExp` works as before. An empty string matches nothing.
+- A string in `propagateTraceHeaderCorsUrls` that names a host (`"https://api.example.com"`) matches that host
+  only, in the browser and in React Native: after it the URL ends or goes on with `/`, `?` or `#`, or with a port
+  when the entry names none. As a bare prefix it also matched `https://api.example.com.other.net/` and
+  `https://api.example.com@other.host/`, and those hosts were sent the `traceparent` header. The scheme and the
+  host compare without regard to case, the rest of the entry exactly. The pattern is `traceHeaderUrlPattern` in
+  `@tracewayapp/core`.
 - `console.error(err)` and other console calls with an Error are recorded with its name, message and stack (at most
   4,096 characters of it), not as `{}`.
 - The SDK's own uploads are no longer traced as requests of the app when `baseUrl` is written with capital letters

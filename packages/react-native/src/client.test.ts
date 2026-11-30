@@ -5,6 +5,7 @@ import {
 import { InMemorySpanExporter } from "@opentelemetry/sdk-trace";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { installFakeNative, settle } from "../test/fake-native";
+import { FakeXhr } from "../test/fake-xhr";
 import {
   AppState,
   emitNative,
@@ -567,6 +568,92 @@ describe("uncaught errors", () => {
     raise(new Error("after shutdown"), false);
     expect(previous).toHaveBeenCalledTimes(1);
     expect(logs.getFinishedLogRecords()).toHaveLength(before);
+  });
+});
+
+describe("propagateTraceHeaderCorsUrls (js-f3)", () => {
+  function traced(urls: string[]): Record<string, boolean> {
+    const result: Record<string, boolean> = {};
+    for (const url of urls) {
+      const xhr = new (globalThis as unknown as { XMLHttpRequest: typeof FakeXhr }).XMLHttpRequest();
+      xhr.open("GET", url);
+      xhr.send();
+      result[url] = xhr.requestHeaders.traceparent !== undefined;
+    }
+    return result;
+  }
+
+  beforeEach(() => {
+    FakeXhr.instances = [];
+    // A class of its own per test: the wrappers go on its prototype.
+    vi.stubGlobal("XMLHttpRequest", class extends FakeXhr {});
+  });
+
+  // The table every Traceway SDK tests this option with: an entry that names a host matches that host only.
+  it.each<[string, Record<string, boolean>]>([
+    [
+      "https://api.example.com",
+      {
+        "https://api.example.com": true,
+        "https://api.example.com/x": true,
+        "https://api.example.com?x=1": true,
+        "https://api.example.com:8443/x": true,
+        "https://API.example.com/x": true,
+        "https://api.example.com.other.net/x": false,
+        "https://api.example.com@other.host/x": false,
+        "https://api.example.com:pass@other.host/x": false,
+        "https://api.example.com:443@other.host/x": false,
+        "https://api.example.community/x": false,
+        "http://api.example.com/x": false,
+      },
+    ],
+    [
+      "https://api.example.com/",
+      { "https://api.example.com/x": true, "https://api.example.com.other.net/": false },
+    ],
+    [
+      "https://api.example.com/v1",
+      {
+        "https://api.example.com/v1/users": true,
+        "https://api.example.com/v1beta": true,
+        "https://api.example.com/V1/users": false,
+      },
+    ],
+    [
+      "https://api.example.com:8443",
+      {
+        "https://api.example.com:8443/x": true,
+        "https://api.example.com:84430/x": false,
+        "https://api.example.com:8443@h/": false,
+      },
+    ],
+    ["https://", { "https://anything.example.org/x": true, "http://anything.example.org/x": false }],
+    ["HTTPS://API.EXAMPLE.COM", { "https://api.example.com/x": true }],
+  ])("the entry %s names its host only", (entry, urls) => {
+    installFakeNative();
+    start({ propagateTraceHeaderCorsUrls: [entry] });
+    expect(traced(Object.keys(urls))).toEqual(urls);
+  });
+
+  it("a RegExp entry is tested as it is, and the deprecated distributedTraceHosts keeps naming hosts", () => {
+    installFakeNative();
+    start({
+      propagateTraceHeaderCorsUrls: [/^https:\/\/img\.example\.com/],
+      distributedTraceHosts: ["api.example.com"],
+    });
+    expect(
+      traced([
+        "https://img.example.com.other.net/x",
+        "https://api.example.com/x",
+        "http://api.example.com:8080/x",
+        "https://api.example.com.other.net/x",
+      ]),
+    ).toEqual({
+      "https://img.example.com.other.net/x": true,
+      "https://api.example.com/x": true,
+      "http://api.example.com:8080/x": true,
+      "https://api.example.com.other.net/x": false,
+    });
   });
 });
 

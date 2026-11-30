@@ -252,7 +252,7 @@ both pages are counted.
 | `metricDimensions` | none | Up to two dimensions of your own on every performance metric, e.g. `{ plan: "pro" }`; never a user id |
 | `detectRoutes` | `true` | Name each view by the route template of the app's router when the router can be read from the page; see [Route names](#route-names) |
 | `captureHttpServerErrors` | `false` | Report fetch / XHR responses with status >= 500 as message issues |
-| `propagateTraceHeaderCorsUrls` | none | Cross-origin URLs that get the W3C `traceparent` header (same-origin requests always do): a string matches every URL that starts with it, a `RegExp` is tested against the URL |
+| `propagateTraceHeaderCorsUrls` | none | Cross-origin URLs that get the W3C `traceparent` header (same-origin requests always do): a string matches every URL that starts with it, and one that names a host (`"https://api.example.com"`) that host only; a `RegExp` is tested against the URL |
 | `logExporter`, `spanExporter` | none | Advanced: replace the OTLP/HTTP exporter of logs or spans, e.g. with an in-memory exporter in tests |
 
 The `capture*`, `sessionRecording`, `replayImages` and `sessions` options are **ceilings**: collection settings, local or remote, can switch
@@ -443,12 +443,13 @@ Every `fetch` / `XHR` is an OpenTelemetry CLIENT span, and same-origin requests 
 a backend instrumented with OpenTelemetry joins the same trace. List cross-origin APIs in
 `propagateTraceHeaderCorsUrls` (their CORS policy must allow the `traceparent` header): a string matches every
 request URL that starts with it, as `propagateTraceHeaderUrls` does on the mobile SDKs, and a `RegExp` is tested
-against the URL. End a host with a slash, so that a longer host name does not match it too:
+against the URL. An entry that names a host (`'https://api.example.com'`) matches that host only, on any port
+unless it names one: not `api.example.com.other.net`, and not a URL that has it before an `@`:
 
 ```ts
 init({
   token: 'YOUR_TOKEN',
-  propagateTraceHeaderCorsUrls: ['https://api.example.com/', /^https:\/\/[a-z]+\.internal\.example\.com\//],
+  propagateTraceHeaderCorsUrls: ['https://api.example.com', /^https:\/\/[a-z]+\.internal\.example\.com\//],
 });
 ```
 
@@ -782,7 +783,8 @@ What differs:
   `getInstanceId()` and `currentSessionId()` are functions (iOS has the properties `instanceId` and
   `currentSessionId`); `flush(timeoutMs?)` takes milliseconds (Swift `flush(timeout:)` takes seconds);
   cross-origin trace headers are set with `propagateTraceHeaderCorsUrls` (apps: `propagateTraceHeaderUrls`), where
-  a string matches the URLs that start with it on every platform (the browser, like Flutter, also takes a `RegExp`);
+  a string matches the URLs that start with it on every platform, and one that names a host that host only (the
+  browser, like Flutter, also takes a `RegExp`);
   the switch that allows replay at all is `sessionRecording` here, on by default (apps: `screenCapture`, off by
   default), so a page that must not be recorded sets `sessionRecording: false`;
   `tracer()` is a function (`Traceway.tracer` on the apps). `app.screen.name` is the route template when one is

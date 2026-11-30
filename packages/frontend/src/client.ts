@@ -55,6 +55,7 @@ import {
   setupWarning,
   SEVERITIES,
   startOptions,
+  traceHeaderUrlPattern,
   TriggerEngine,
   unitHash,
   uuidToBytes,
@@ -382,8 +383,9 @@ export interface TracewayFrontendOptions {
   captureHttpServerErrors?: boolean;
   /**
    * Cross-origin URLs that receive the W3C `traceparent` header (same-origin requests always do). A string names
-   * every URL that starts with it (`"https://api.example.com/"`), as `propagateTraceHeaderUrls` does on the mobile
-   * SDKs; a RegExp is tested against the whole URL. An empty string names none.
+   * every URL that starts with it (`"https://api.example.com/v1/"`), as `propagateTraceHeaderUrls` does on the
+   * mobile SDKs, and one that names a host (`"https://api.example.com"`) that host only, on any port unless it
+   * names one; a RegExp is tested against the whole URL. An empty string names none.
    */
   propagateTraceHeaderCorsUrls?: Array<string | RegExp>;
   /**
@@ -915,12 +917,12 @@ export class TracewayFrontendClient {
       const corsUrls = this.options.propagateTraceHeaderCorsUrls;
       const networkConfig = {
         ignoreUrls: [ownUrls],
-        // A string names the URLs that start with it, as on the mobile SDKs; the instrumentation itself would
-        // only take the one URL equal to it.
+        // A string names the URLs that start with it, as on the mobile SDKs, and a string that names a host only
+        // that host; the instrumentation itself would only take the one URL equal to it.
         propagateTraceHeaderCorsUrls: Array.isArray(corsUrls)
           ? corsUrls
               .filter((url) => url instanceof RegExp || (typeof url === "string" && url))
-              .map((url) => (typeof url === "string" ? new RegExp(`^${escapeRegExp(url)}`) : url))
+              .map((url) => (typeof url === "string" ? traceHeaderUrlPattern(url) : url))
           : undefined,
       };
       instrumentations.push(

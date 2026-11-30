@@ -315,7 +315,7 @@ Every request is a CLIENT span with `http.request.method`, `url.full`, `server.a
 <TracewayProvider token="YOUR_TOKEN" options={{ propagateTraceHeaderCorsUrls: ["https://api.example.com"] }}>
 ```
 
-A string names the URLs that start with it, a `RegExp` those it matches. No URL gets the header unless it is named, because a React Native app has no origin of its own.
+A string names the URLs that start with it, a `RegExp` those it matches. An entry that names a host, as above, names that host only, on any port unless it names one: not `api.example.com.other.net`, and not a URL that has it before an `@`. No URL gets the header unless it is named, because a React Native app has no origin of its own.
 
 ## Metrics
 

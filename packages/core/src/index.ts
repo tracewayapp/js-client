@@ -45,6 +45,7 @@ export {
 } from "./connection.js";
 export type { TracewayEndpoints, StartFields } from "./connection.js";
 export { uuidv7, unitHash, bytesToUuid, uuidToBytes } from "./ids.js";
+export { traceHeaderUrlPattern } from "./trace-header-url.js";
 
 export type {
   Mode,

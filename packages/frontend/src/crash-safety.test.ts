@@ -720,6 +720,57 @@ describe("the fetch instrumentation (JS-12, JS-15, JS-10)", () => {
     expect(await traced(`${location.origin}/same-origin`)).toBe(true);
   });
 
+  // The table every Traceway SDK tests this option with (js-f3): an entry that names a host matches that host only.
+  it.each<[string, Record<string, boolean>]>([
+    [
+      "https://api.example.com",
+      {
+        "https://api.example.com": true,
+        "https://api.example.com/x": true,
+        "https://api.example.com?x=1": true,
+        "https://api.example.com:8443/x": true,
+        "https://API.example.com/x": true,
+        "https://api.example.com.other.net/x": false,
+        "https://api.example.com@other.host/x": false,
+        "https://api.example.com:pass@other.host/x": false,
+        "https://api.example.com:443@other.host/x": false,
+        "https://api.example.community/x": false,
+        "http://api.example.com/x": false,
+      },
+    ],
+    [
+      "https://api.example.com/",
+      { "https://api.example.com/x": true, "https://api.example.com.other.net/": false },
+    ],
+    [
+      "https://api.example.com/v1",
+      {
+        "https://api.example.com/v1/users": true,
+        "https://api.example.com/v1beta": true,
+        "https://api.example.com/V1/users": false,
+      },
+    ],
+    [
+      "https://api.example.com:8443",
+      {
+        "https://api.example.com:8443/x": true,
+        "https://api.example.com:84430/x": false,
+        "https://api.example.com:8443@h/": false,
+      },
+    ],
+    ["https://", { "https://anything.example.org/x": true, "http://anything.example.org/x": false }],
+    ["HTTPS://API.EXAMPLE.COM", { "https://api.example.com/x": true }],
+  ])("the entry %s of propagateTraceHeaderCorsUrls names its host only (js-f3)", async (entry, urls) => {
+    init({ ...CS, ...options({ propagateTraceHeaderCorsUrls: [entry] }) });
+    const traced: Record<string, boolean> = {};
+    for (const url of Object.keys(urls)) {
+      await fetch(url);
+      const [, sent] = network.mock.calls.at(-1)! as [string, RequestInit | undefined];
+      traced[url] = new Headers(sent?.headers).has("traceparent");
+    }
+    expect(traced).toEqual(urls);
+  });
+
   it.each([
     "https://traceway.test",
     "https://Traceway.Test",
