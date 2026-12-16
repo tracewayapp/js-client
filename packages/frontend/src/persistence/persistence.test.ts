@@ -330,6 +330,7 @@ describe("persistence transitions", () => {
         captureResourceTiming: false,
         logExporter: {
           export: (_records, done) => done({ code: ExportResultCode.SUCCESS }),
+          forceFlush: async () => {},
           shutdown: async () => {},
         },
         spanExporter: new InMemorySpanExporter(),

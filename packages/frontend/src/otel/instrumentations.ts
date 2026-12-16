@@ -6,13 +6,18 @@ import { W3CTraceContextPropagator } from "@opentelemetry/core";
 import { StackContextManager } from "@opentelemetry/sdk-trace";
 import { guarded } from "../guarded.js";
 
-type Method = (this: unknown, ...args: any[]) => any;
+type Method<Receiver> = (this: Receiver, ...args: any[]) => any;
+
+interface NavigationState {
+  _hasProcessedInitialLoad: boolean;
+  _onHardNavigation(): void;
+}
 
 /** A subclass of `Base` whose `method` is `replace(the base method)`: the methods patched here are private. */
-function override<T extends abstract new (...args: any[]) => object>(
+function override<T extends abstract new (...args: any[]) => object, Receiver>(
   Base: T,
   method: string,
-  replace: (base: Method) => Method,
+  replace: (base: Method<Receiver>) => Method<Receiver>,
 ): T {
   abstract class Patched extends Base {}
   (Patched.prototype as any)[method] = replace((Base.prototype as any)[method]);
@@ -64,8 +69,8 @@ export const SafeNavigationInstrumentation = override(
   // The base waits for DOMContentLoaded unless the page has loaded completely: started after that event and
   // before `load`, it would wait for an event that has passed, and the landing page would have no navigation.
   "_waitForPageLoad",
-  (base) =>
-    function (this: { _hasProcessedInitialLoad: boolean; _onHardNavigation(): void }) {
+  (base: Method<NavigationState>) =>
+    function (this: NavigationState) {
       if (document.readyState === "loading" || this._hasProcessedInitialLoad)
         return base.call(this);
       this._hasProcessedInitialLoad = true;

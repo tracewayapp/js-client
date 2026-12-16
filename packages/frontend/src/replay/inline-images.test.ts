@@ -1,7 +1,7 @@
 /** CONTRACT §14.5: `replay.images = "always"` on the web, the encoding rules of every platform that inlines. */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { eventWithTime } from "@rrweb/types";
-import { ImageInliner, MAX_SESSION_IMAGE_BYTES, ReplaySegmentImages } from "./inline-images.js";
+import { type CorsImageLoader, ImageInliner, MAX_SESSION_IMAGE_BYTES, ReplaySegmentImages } from "./inline-images.js";
 import type { PictureCopy } from "./off-thread.js";
 
 interface Drawn {
@@ -242,7 +242,7 @@ describe("ImageInliner", () => {
     const b = picture([100, 100], [100, 100], "https://cdn.other.test/b.jpg");
     const c = picture([100, 100], [100, 100], "https://img.third.test/c.jpg");
     tainting(a.img, b.img, c.img);
-    const loadCors = vi.fn(async () => null);
+    const loadCors = vi.fn<CorsImageLoader>(async () => null);
     const inliner = setup([a, b, c], 10_000, loadCors);
     inliner.inline(snapshot([a]), true, new ReplaySegmentImages());
     await tick();
@@ -611,7 +611,7 @@ describe("ImageInliner off the main thread (capture pacing)", () => {
       picture: vi.fn(async (image: HTMLImageElement, _width: number, _height: number, _limits: object) => make(image)),
     };
   }
-  function inliner(pictures: Array<ReturnType<typeof picture>>, off: ReturnType<typeof worker>, loadCors = async (): Promise<HTMLImageElement | null> => null) {
+  function inliner(pictures: Array<ReturnType<typeof picture>>, off: ReturnType<typeof worker>, loadCors: CorsImageLoader = async () => null) {
     const byId = new Map<number, Node>(pictures.map((p) => [p.node.id, p.img]));
     return new ImageInliner((id) => byId.get(id) ?? null, 10_000, loadCors, off);
   }
