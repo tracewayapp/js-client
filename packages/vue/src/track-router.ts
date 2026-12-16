@@ -6,7 +6,7 @@ interface RouteLike {
 }
 
 interface RouterLike {
-  afterEach(guard: (to: RouteLike) => void): unknown;
+  afterEach(guard: (to: RouteLike, from?: RouteLike, failure?: unknown) => void): unknown;
 }
 
 /**
@@ -17,9 +17,10 @@ interface RouterLike {
  */
 export function trackRouter(router: RouterLike): void {
   guarded("vue.trackRouter", () =>
-    router.afterEach((to) =>
+    router.afterEach((to, _from, failure) =>
       // A router guard of the app: whatever the route looks like, it must not break the navigation.
       guarded("vue.trackRouter", () => {
+        if (failure) return;
         const matched = to.matched ?? [];
         setRoute(matched.length ? matched[matched.length - 1]!.path : null);
       }),
