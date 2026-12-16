@@ -35,12 +35,34 @@ export function getInjectionOffset(code: string): number {
     const newline = code.indexOf("\n");
     offset = newline === -1 ? code.length : newline + 1;
   }
-  const head = code.slice(offset);
-  const directives = head.match(
-    /^(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\r\n]*[\r\n])*(?:"[^"]*";?|'[^']*';?)?/,
-  );
-  if (directives) {
-    offset += directives[0].length;
+  // Skip the entire directive prologue. A leading string may instead be
+  // part of an expression, including one continued across a line break.
+  const trivia = /(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\r\n\u2028\u2029]*[\r\n\u2028\u2029])*/y;
+  const literal = /"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'/y;
+  const continuation = /[.([`*/%<>=&|^?,]|!=|\+(?!\+)|-(?!-)|(?:in|instanceof)\b/y;
+  function skipTrivia(from: number): number {
+    trivia.lastIndex = from;
+    trivia.exec(code);
+    return trivia.lastIndex;
+  }
+
+  offset = skipTrivia(offset);
+  for (;;) {
+    literal.lastIndex = offset;
+    if (!literal.test(code)) break;
+    const end = literal.lastIndex;
+    const next = skipTrivia(end);
+    if (code[next] === ";") {
+      offset = next + 1;
+    } else {
+      continuation.lastIndex = next;
+      const lineBreak = /[\r\n\u2028\u2029]/.test(code.slice(end, next));
+      if (next < code.length && (!lineBreak || continuation.test(code))) break;
+      offset = end;
+    }
+    const start = skipTrivia(offset);
+    if (code[start] !== '"' && code[start] !== "'") break;
+    offset = start;
   }
   return offset;
 }
@@ -69,7 +91,8 @@ export function addDebugIdComment(code: string, debugId: string): string {
   if (idx !== -1) {
     const lineEnd = code.indexOf("\n", idx);
     const after = lineEnd === -1 ? "" : code.slice(lineEnd);
-    if (after.trim() === "") {
+    const lineStart = code.lastIndexOf("\n", idx) + 1;
+    if (after.trim() === "" && code.slice(lineStart, idx).trim() === "") {
       const before = code.slice(0, idx);
       const separator = before.endsWith("\n") ? "" : "\n";
       return before + separator + comment + "\n" + code.slice(idx);

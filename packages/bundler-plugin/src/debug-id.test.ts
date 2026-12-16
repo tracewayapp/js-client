@@ -70,6 +70,12 @@ describe("addDebugIdComment", () => {
     );
   });
 
+  it("does not insert a comment into a sourceMappingURL string literal", () => {
+    const code = 'return "//# sourceMappingURL=not-a-comment";';
+    const patched = addDebugIdComment(code, ID);
+    expect(new Function(patched)()).toBe("//# sourceMappingURL=not-a-comment");
+  });
+
   it("appends when there is no sourceMappingURL comment", () => {
     expect(addDebugIdComment("console.log(1);", ID)).toBe(
       `console.log(1);\n//# debugId=${ID}\n`,

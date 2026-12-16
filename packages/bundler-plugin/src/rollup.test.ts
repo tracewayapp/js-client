@@ -64,6 +64,25 @@ describe("tracewayDebugIds rollup plugin", () => {
 });
 
 describe("tracewayDebugIds idempotency and asset filtering", () => {
+  it.each([
+    '"use client"; /* license */ "use strict";',
+    '"use client"\n"use strict"\n',
+    '"a\\"b";\n"use strict";',
+  ])("preserves strict mode after multiple directives (%s)", (directives) => {
+    const code = directives + "return this;";
+    const out = tracewayDebugIds().renderChunk(code, { fileName: "app.js" })!;
+    expect(new Function("window", out.code)({ Error })).toBeUndefined();
+  });
+
+  it.each(['"abc".toUpperCase()', '"abc"\n.slice(1)', '"abc" /* comment */ + "d"'])(
+    "does not split a leading expression (%s)",
+    (expression) => {
+      const code = expression + ";";
+      const out = tracewayDebugIds().renderChunk(code, { fileName: "app.js" })!;
+      expect(out.code.endsWith(code)).toBe(true);
+    },
+  );
+
   it("is a no-op on already instrumented code", () => {
     const plugin = tracewayDebugIds();
     const first = plugin.renderChunk("export const z = 3;\n", {
