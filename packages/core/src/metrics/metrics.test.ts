@@ -45,6 +45,26 @@ describe("MetricAggregator", () => {
     expect(agg.drain()).toBeNull();
   });
 
+  it("distinguishes dimension names and values containing separators", () => {
+    const agg = new MetricAggregator();
+    agg.count("requests", 1, { tag: "region=us" });
+    agg.count("requests", 2, { "tag=region": "us" });
+    expect(agg.drain()!.sums.map((p) => p.value)).toEqual([1, 2]);
+  });
+
+  it("keeps counting known overflow cells when all slots are occupied", () => {
+    const agg = new MetricAggregator({ maxCells: 1 });
+    agg.count("view");
+    for (let i = 0; i < 51; i++)
+      agg.count("view", 1, { "url.path": "/a", group: String(i) });
+    expect(agg.dropped).toBe(1);
+    agg.count("view", 1, { "url.path": "/b", group: "0" });
+    expect(agg.dropped).toBe(1);
+    const sums = agg.drain()!.sums;
+    expect(sums).toHaveLength(51);
+    expect(sums.find((p) => p.dims.group === "0")!.value).toBe(2);
+  });
+
   it("stores a ratio as a part counter and a total counter", () => {
     const agg = new MetricAggregator();
     agg.ratio("request.failed", 1, 4, { host: "api" });
@@ -83,6 +103,27 @@ describe("MetricAggregator", () => {
 });
 
 describe("encodeMetrics", () => {
+  it("keeps different units separate through aggregation and export", () => {
+    const agg = new MetricAggregator();
+    agg.observe("latency", 100, {}, "ms");
+    agg.observe("latency", 1, {}, "s");
+    const body = encodeMetrics(agg.drain()!, {}, { name: "test", version: "1" }) as any;
+    const metrics = body.resourceMetrics[0].scopeMetrics[0].metrics;
+    expect(metrics.map((m: any) => [m.unit, m.exponentialHistogram.dataPoints[0].sum]))
+      .toEqual([["ms", 100], ["s", 1]]);
+  });
+
+  it("exports a histogram even when its name matches a counter's internal key", () => {
+    const agg = new MetricAggregator();
+    agg.observe("sum:requests", 5);
+    agg.count("requests");
+    const body = encodeMetrics(agg.drain()!, {}, { name: "test", version: "1" }) as any;
+    expect(body.resourceMetrics[0].scopeMetrics[0].metrics).toMatchObject([
+      { name: "sum:requests", exponentialHistogram: { dataPoints: [{ sum: 5 }] } },
+      { name: "requests", sum: { dataPoints: [{ asDouble: 1 }] } },
+    ]);
+  });
+
   it("renders delta exponential histograms and sums", () => {
     let now = 1_700_000_000_000;
     const agg = new MetricAggregator({ now: () => now });

@@ -54,14 +54,15 @@ export function encodeMetrics(
   const metrics = new Map<string, Record<string, any>>();
 
   for (const point of batch.histograms) {
-    let metric = metrics.get(point.name);
+    const key = JSON.stringify([point.name, point.unit]);
+    let metric = metrics.get(key);
     if (!metric) {
       metric = {
         name: point.name,
         unit: point.unit,
         exponentialHistogram: { aggregationTemporality: DELTA, dataPoints: [] },
       };
-      metrics.set(point.name, metric);
+      metrics.set(key, metric);
     }
     const h = point.histogram;
     const dataPoint: Record<string, unknown> = {

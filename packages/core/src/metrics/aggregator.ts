@@ -47,10 +47,11 @@ const FOLD_HEADROOM = 50;
 export const OVERFLOW_VALUE = "other";
 export const VIEW_DIMENSION = "url.path";
 
-function cellKey(name: string, dims: MetricDims): string {
-  let key = name;
-  for (const k of Object.keys(dims).sort()) key += `\u001f${k}=${dims[k]}`;
-  return key;
+function cellKey(name: string, dims: MetricDims, unit: string): string {
+  // Names and dimension values can contain any delimiter.
+  const parts = [name, unit];
+  for (const k of Object.keys(dims).sort()) parts.push(k, dims[k]!);
+  return JSON.stringify(parts);
 }
 
 /**
@@ -86,7 +87,7 @@ export class MetricAggregator {
   ): void {
     // Before the cell exists: a value the histogram rejects would leave an empty cell, uploaded with null min/max.
     if (!Number.isFinite(value) || value < 0) return;
-    const cell = this.cell(this.histograms, name, dims, (d) => ({
+    const cell = this.cell(this.histograms, name, dims, unit, (d) => ({
       name,
       unit,
       dims: d,
@@ -99,7 +100,7 @@ export class MetricAggregator {
 
   count(name: string, n = 1, dims: MetricDims = {}): void {
     if (!Number.isFinite(n) || n <= 0) return;
-    const cell = this.cell(this.sums, name, dims, (d) => ({
+    const cell = this.cell(this.sums, name, dims, "", (d) => ({
       name,
       dims: d,
       value: 0,
@@ -140,24 +141,26 @@ export class MetricAggregator {
     cells: Map<string, T>,
     name: string,
     dims: MetricDims,
+    unit: string,
     create: (dims: MetricDims) => T,
   ): T | null {
-    let key = cellKey(name, dims);
+    let key = cellKey(name, dims, unit);
     let found = cells.get(key);
     if (found) return found;
     let kept = dims;
     if (this.size >= this.maxCells) {
-      if (
-        dims[VIEW_DIMENSION] === undefined ||
-        this.size >= this.maxCells + FOLD_HEADROOM
-      ) {
+      if (dims[VIEW_DIMENSION] === undefined) {
         this.dropped++;
         return null;
       }
       kept = { ...dims, [VIEW_DIMENSION]: OVERFLOW_VALUE };
-      key = cellKey(name, kept);
+      key = cellKey(name, kept, unit);
       found = cells.get(key);
       if (found) return found;
+      if (this.size >= this.maxCells + FOLD_HEADROOM) {
+        this.dropped++;
+        return null;
+      }
     }
     const created = create({ ...kept });
     cells.set(key, created);
