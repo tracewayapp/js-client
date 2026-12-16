@@ -207,6 +207,67 @@ describe("OpampHttpClient", () => {
     );
     opamp.stop();
   });
+
+  it.each([401, 404, 0])("ignores a late failure after stop (%s)", async (status) => {
+    const onFailure = vi.fn();
+    const { opamp } = client({
+      onUnauthorized: onFailure,
+      onUnsupported: onFailure,
+      onUnavailable: onFailure,
+      fetchImpl: async () => {
+        if (!status) throw new Error("offline");
+        return reply(status);
+      },
+    });
+    opamp.start();
+    const pending = opamp.poll();
+    opamp.stop();
+    await pending;
+    expect(onFailure).not.toHaveBeenCalled();
+  });
+
+  it("starts a fresh poll on restart and ignores the earlier response", async () => {
+    let finish!: (response: Response) => void;
+    const fetchImpl = vi.fn()
+      .mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }))
+      .mockResolvedValueOnce(reply(200, serverToAgent({})));
+    const { opamp, applied } = client({ fetchImpl });
+    opamp.start();
+    opamp.stop();
+    opamp.start();
+    finish(reply(200, serverToAgent({ config: "stale" })));
+    await opamp.poll();
+    expect(applied).toHaveLength(0);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    opamp.stop();
+  });
+
+  it.each(["request", "body"])("recovers if the %s ignores abort", async (stall) => {
+    let finish!: () => void;
+    const stuck = new Promise<void>((resolve) => { finish = resolve; });
+    const onUnavailable = vi.fn();
+    const fetchImpl = vi.fn()
+      .mockImplementationOnce(async () => {
+        if (stall === "request") await stuck;
+        const response = reply(200, serverToAgent({ config: "late" }));
+        if (stall === "body") {
+          const read = response.arrayBuffer.bind(response);
+          response.arrayBuffer = () => stuck.then(read);
+        }
+        return response;
+      })
+      .mockResolvedValueOnce(reply(200, serverToAgent({})));
+    const { opamp, applied } = client({ requestTimeoutMs: 100, fetchImpl, onUnavailable });
+    opamp.start();
+    await vi.advanceTimersByTimeAsync(30_100);
+    expect(onUnavailable).toHaveBeenCalledOnce();
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    finish();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(applied).toHaveLength(0);
+    opamp.stop();
+  });
+
   it("does not apply a response after shutdown", async () => {
     let resolve!: (response: Response) => void;
     const { opamp, applied } = client({

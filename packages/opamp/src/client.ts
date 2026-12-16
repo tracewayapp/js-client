@@ -86,6 +86,7 @@ export class OpampHttpClient {
   private backoffMs = 0;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private inFlight: Promise<void> | null = null;
+  private controller: AbortController | null = null;
   private stopped = true;
   private lastPollAt = 0;
   /** Polls made at once since the last one that waited for the interval. */
@@ -115,6 +116,9 @@ export class OpampHttpClient {
 
   stop(): void {
     this.stopped = true;
+    this.controller?.abort();
+    this.controller = null;
+    this.inFlight = null;
     if (this.timer !== null) {
       clearTimeout(this.timer);
       this.timer = null;
@@ -138,8 +142,14 @@ export class OpampHttpClient {
       clearTimeout(this.timer);
       this.timer = null;
     }
-    this.inFlight = this.exchange().finally(() => {
-      this.inFlight = null;
+    const controller = new AbortController();
+    this.controller = controller;
+    this.inFlight = this.exchange(controller).finally(() => {
+      // A restart may already have another poll in progress.
+      if (this.controller === controller) {
+        this.controller = null;
+        this.inFlight = null;
+      }
     });
     return this.inFlight;
   }
@@ -163,14 +173,22 @@ export class OpampHttpClient {
     );
   }
 
-  private async exchange(): Promise<void> {
-    const controller = new AbortController();
+  private async exchange(controller: AbortController): Promise<void> {
+    const { signal } = controller;
+    // Custom fetch implementations can ignore cancellation, including while reading the body.
+    const aborted = new Promise<void>((resolve) =>
+      signal.addEventListener("abort", () => resolve(), { once: true }),
+    );
     const timer = setTimeout(
       () => controller.abort(),
       this.options.requestTimeoutMs ?? 10_000,
     );
     try {
-      await this.exchangeWithSignal(controller.signal);
+      await Promise.race([this.exchangeWithSignal(signal), aborted]);
+      if (signal.aborted && this.controller === controller) {
+        this.options.onUnavailable?.();
+        this.backOff(null);
+      }
     } finally {
       clearTimeout(timer);
     }
@@ -200,11 +218,13 @@ export class OpampHttpClient {
         signal,
       );
     } catch {
+      if (signal.aborted) return;
       this.options.onUnavailable?.();
       this.backOff(null);
       return;
     }
 
+    if (signal.aborted) return;
     if (
       response.status === 404 ||
       response.status === 405 ||
@@ -232,6 +252,7 @@ export class OpampHttpClient {
     } catch {
       message = null;
     }
+    if (signal.aborted) return;
     if (
       response.status === 429 ||
       response.status >= 500 ||
