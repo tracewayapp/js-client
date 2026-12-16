@@ -70,6 +70,20 @@ describe("upload", () => {
     ).rejects.toThrow("Upload failed (401): bad token");
   });
 
+  it("walks directories ending in .map or .js without uploading them as files", async () => {
+    const fetchMock = stubFetch();
+    mkdirSync(join(dir, "nested.map"));
+    mkdirSync(join(dir, "nested.map", "app.js"));
+    writeFileSync(join(dir, "nested.map", "app.js.map"), '{"version":3}');
+    await upload({ url: DEFAULT_URL, token: "tok", directory: dir });
+    const form = fetchMock.mock.calls[0][1].body as FormData;
+    expect(form.getAll("files").map((f) => (f as File).name).sort()).toEqual([
+      "assets/index-abc.js",
+      "assets/index-abc.js.map",
+      "nested.map/app.js.map",
+    ]);
+  });
+
   it("uploads nothing when the directory holds no map", async () => {
     const fetchMock = stubFetch();
     const empty = mkdtempSync(join(tmpdir(), "traceway-sourcemaps-empty-"));

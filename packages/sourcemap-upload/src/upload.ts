@@ -1,4 +1,4 @@
-import { readFileSync, statSync, existsSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { resolve, join } from "node:path";
 import { glob } from "glob";
 import { uploadEndpoint } from "./options.js";
@@ -14,7 +14,7 @@ const MAX_FILE_SIZE = 50 * 1024 * 1024; // 50MB
 export async function upload(options: UploadOptions): Promise<void> {
   const dir = resolve(options.directory);
 
-  const maps = await glob("**/*.map", { cwd: dir });
+  const maps = await glob("**/*.map", { cwd: dir, nodir: true });
 
   if (maps.length === 0) {
     console.log("No .map files found in", dir);
@@ -29,7 +29,10 @@ export async function upload(options: UploadOptions): Promise<void> {
   for (const mapFile of maps) {
     files.push(mapFile);
     const bundleFile = mapFile.replace(/\.map$/, "");
-    if (/\.(js|cjs|mjs)$/.test(bundleFile) && existsSync(join(dir, bundleFile))) {
+    if (
+      /\.(js|cjs|mjs)$/.test(bundleFile) &&
+      statSync(join(dir, bundleFile), { throwIfNoEntry: false })?.isFile()
+    ) {
       files.push(bundleFile);
       bundleCount++;
     }
