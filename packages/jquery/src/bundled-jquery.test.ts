@@ -82,6 +82,18 @@ describe("the jQuery option", () => {
     expect(jq.$).toHaveBeenCalledWith(document);
   });
 
+  it("allows binding again after a failed installation and binds only once", async () => {
+    const { init } = await load();
+    const jq = fakeJQuery();
+    jq.$.mockImplementationOnce(() => { throw new Error("not ready"); });
+    const options = { token: "tok", jQuery: jq.$ as never };
+    init(options);
+    init(options);
+    init(options);
+    expect(jq.$).toHaveBeenCalledTimes(2);
+    expect(() => jq.fire({}, { status: 500 }, {}, "error")).not.toThrow();
+  });
+
   it("still finds window.jQuery without the option", async () => {
     const { init, warn } = await load();
     const jq = fakeJQuery();

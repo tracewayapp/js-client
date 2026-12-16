@@ -79,8 +79,6 @@ function installJQueryErrorHandler(given: JQueryLike | undefined): void {
     );
     return;
   }
-  ajaxHandlerInstalled = true;
-
   jq(document).ajaxError(function (_event, jqXHR, settings, thrownError) {
     // Inside jQuery's event dispatch, which has no try: a throw here would stop the request's `complete`
     // callbacks, ajaxComplete and ajaxStop.
@@ -97,6 +95,7 @@ function installJQueryErrorHandler(given: JQueryLike | undefined): void {
       );
     });
   });
+  ajaxHandlerInstalled = true;
 }
 
 export {
