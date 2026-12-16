@@ -72,6 +72,16 @@ describe("installNetworkCapture", () => {
     expect(xhr.listenerCount()).toBe(0);
   });
 
+  it.each(["café 東京 🚀", "\ud800", "\ud800東"])(
+    "reports a string request body's UTF-8 byte length (%j)",
+    async (body) => {
+      install();
+      request("POST", "https://api.example.com", body).respond(200);
+      const [span] = await finished();
+      expect(span!.attributes["http.request.body.size"]).toBe(new TextEncoder().encode(body).byteLength);
+    },
+  );
+
   it("marks 4xx and 5xx answers and failed requests as errors", async () => {
     install();
     request("GET", "https://api.example.com/a").respond(503);

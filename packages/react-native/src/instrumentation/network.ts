@@ -1,6 +1,7 @@
 import { SpanKind, SpanStatusCode } from "@opentelemetry/api";
 import type { Context, Span, Tracer } from "@opentelemetry/api";
 import { guarded } from "@tracewayapp/core";
+import { utf8Length } from "../utf8.js";
 
 export interface NetworkHooks {
   tracer(): Tracer | undefined;
@@ -31,7 +32,7 @@ export function withoutCredentials(url: string): string {
 
 function bodySize(body: unknown): number | undefined {
   if (body == null) return undefined;
-  if (typeof body === "string") return body.length;
+  if (typeof body === "string") return utf8Length(body);
   if (typeof Blob !== "undefined" && body instanceof Blob) return body.size;
   if (body instanceof ArrayBuffer) return body.byteLength;
   if (ArrayBuffer.isView(body)) return body.byteLength;
