@@ -293,6 +293,32 @@ describe("context", () => {
       });
     });
 
+    it.each([true, false])("merges spans once when an async fork settles (rejects: %s)", async (rejects) => {
+      await withTraceContext({}, async () => {
+        const span = { id: "child", name: "child", startTime: new Date().toISOString(), duration: 10 };
+        const result = forkTraceContext(async () => {
+          addSpanToContext(span);
+          await Promise.resolve();
+          addSpanToContext({ ...span, id: "after-await" });
+          if (rejects) throw new Error("failed");
+          return 42;
+        });
+        if (rejects) await expect(result).rejects.toThrow("failed");
+        else await expect(result).resolves.toBe(42);
+        expect(getTraceSpans().map((s) => s.id)).toEqual(["child", "after-await"]);
+      });
+    });
+
+    it("preserves completed spans if the fork throws synchronously", () => {
+      withTraceContext({}, () => {
+        expect(() => forkTraceContext(() => {
+          addSpanToContext({ id: "child", name: "child", startTime: new Date().toISOString(), duration: 10 });
+          throw new Error("failed");
+        })).toThrow("failed");
+        expect(getTraceSpans().map((s) => s.id)).toEqual(["child"]);
+      });
+    });
+
     it("should return the forked function result", () => {
       withTraceContext({}, () => {
         const result = forkTraceContext(() => "forked-result");

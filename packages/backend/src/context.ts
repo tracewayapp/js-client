@@ -226,12 +226,20 @@ export function forkTraceContext<T>(fn: () => T): T | undefined {
     attributes: { ...parentCtx.attributes },
   };
 
-  return asyncLocalStorage.run(forkedContext, () => {
-    const result = fn();
-    // Merge spans back to parent after completion
-    parentCtx.spans.push(...forkedContext.spans);
-    return result;
-  });
+  const merge = () => {
+    for (const span of forkedContext.spans) parentCtx.spans.push(span);
+  };
+  let result: T;
+  try {
+    result = asyncLocalStorage.run(forkedContext, fn);
+  } catch (error) {
+    merge();
+    throw error;
+  }
+  // An async fork can still add spans after its first await.
+  if (result instanceof Promise) return result.finally(merge) as T;
+  merge();
+  return result;
 }
 
 // Export the AsyncLocalStorage instance for advanced use cases
