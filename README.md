@@ -17,6 +17,12 @@ Official JavaScript / TypeScript client SDKs for [Traceway](https://tracewayapp.
 
 [Traceway](https://tracewayapp.com) is a completely open-source error tracking platform. You can [self-host](https://docs.tracewayapp.com/server) it or use [Traceway Cloud](https://tracewayapp.com).
 
+## Changes in 2.2.0
+
+Upgrading from 2.1? Update the Traceway packages you install directly to 2.2.0 together. Keep your existing initialization and collection settings.
+
+The browser SDK starts a new session on the first input after a timeout, even if the browser delayed its timers. Metrics with different units or dimensions stay separate, and remote configuration polling recovers from stalled requests. See the [changelog](CHANGELOG.md) for framework, React Native and build tool fixes.
+
 ## Changes in 2.1.0
 
 The browser SDK starts with `init({ token: "YOUR_TOKEN" })`. It sends to Traceway Cloud unless `baseUrl` names a self-hosted server, every other option goes in the same object, and the React, Vue, Svelte and jQuery packages take the same `token` and `baseUrl`. Upgrading from 2.0: the connection string still works, with one deprecation warning that names the new form. `token@https://host/api/report` becomes `{ token, baseUrl: "https://host" }`, and for Traceway Cloud just `{ token }`; every variation of the old string (with or without `/api` or `/api/report`, a trailing slash, no scheme) keeps working.

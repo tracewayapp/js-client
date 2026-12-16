@@ -1,6 +1,22 @@
 # Changelog
 
-## 2.1.0 — unreleased
+## 2.2.0
+
+All ten active npm packages share this version. Applications using 2.1 can keep their existing configuration.
+
+- Metrics keep units and dimensions distinct and continue counting known overflow groups at the limit.
+  Wildcard triggers match redacted log text that starts with an asterisk.
+- The browser SDK checks for session expiry before accepting new input. Replay event types now match rrweb.
+- OpAMP cancels pending polls on stop, ignores late responses and recovers when a request or its response body stalls.
+- React, React Native, Vue and Svelte remove stale attributes correctly, including keys such as `constructor`.
+  Vue keeps the current route when a navigation guard cancels a transition. jQuery can retry a failed AJAX handler installation.
+- React Native measures string request bodies in UTF-8 bytes.
+- Debug ID injection preserves directives such as `"use strict"` and leaves string expressions intact.
+  The source map uploader traverses directories ending in `.js` or `.map` without trying to upload the directories themselves.
+
+The Git tag also includes fixes for forked spans in the deprecated backend SDK and error responses in the deprecated NestJS SDK. Neither package is part of the npm release.
+
+## 2.1.0 — 2026-11-30
 
 All ten workspace packages move to 2.1.0 together, as the repo releases them: the browser packages (`core`,
 `opamp`, `frontend`, `react`, `vue`, `svelte`, `jquery`) and `react-native`, `sourcemap-upload` and

@@ -17,7 +17,7 @@ Uploads `.map` files (and their minified bundles) to your Traceway backend so th
 
 [Traceway](https://tracewayapp.com) is a completely open-source error tracking platform. You can [self-host](https://docs.tracewayapp.com/server) it or use [Traceway Cloud](https://tracewayapp.com).
 
-> **Version 2.1.0.** This package is versioned in lockstep with the Traceway browser SDK. The flags, environment variables and upload endpoint are the same as in 1.x; since 2.1.0 `--url` is optional and defaults to Traceway Cloud. It works with any version of the Traceway SDKs.
+> **Version 2.2.0.** This package shares the browser SDK's version and works with any version of the Traceway SDKs. Since 2.1.0, `--url` is optional and defaults to Traceway Cloud. Version 2.2.0 also handles directories whose names end in `.js` or `.map`.
 
 ## Features
 
