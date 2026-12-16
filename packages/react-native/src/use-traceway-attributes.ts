@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { guarded } from "@tracewayapp/core";
 import { setAttributes as setAttrs, removeAttribute } from "./sdk.js";
 
 /**
@@ -19,30 +20,13 @@ export function useTracewayAttributes(
 ): void {
   const prevRef = useRef<Record<string, string>>({});
 
-  const fingerprint = stableFingerprint(attributes);
-
   useEffect(() => {
-    const next = attributes ?? {};
-    const prev = prevRef.current;
+    guarded("useTracewayAttributes", () => {
+      prevRef.current = syncAttributes(prevRef.current, attributes);
+    });
+  });
 
-    const toSet: Record<string, string> = {};
-    for (const k of Object.keys(next)) {
-      if (prev[k] !== next[k]) toSet[k] = next[k]!;
-    }
-    if (Object.keys(toSet).length > 0) {
-      setAttrs(toSet);
-    }
-
-    for (const k of Object.keys(prev)) {
-      if (!(k in next)) {
-        removeAttribute(k);
-      }
-    }
-
-    prevRef.current = { ...next };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [fingerprint]);
-
+  // Cleanup on unmount — remove only what the hook currently owns.
   useEffect(() => {
     return () => {
       for (const k of Object.keys(prevRef.current)) {
@@ -53,14 +37,27 @@ export function useTracewayAttributes(
   }, []);
 }
 
-function stableFingerprint(
+/** Pushes the deltas from `prev` to `attributes` and returns what is set now. */
+function syncAttributes(
+  prev: Record<string, string>,
   attributes: Record<string, string> | null | undefined,
-): string {
-  if (!attributes) return "";
-  const keys = Object.keys(attributes).sort();
-  const parts: string[] = [];
-  for (const k of keys) {
-    parts.push(`${k}=${attributes[k]}`);
+): Record<string, string> {
+  // Untyped JS may pass a string or a number: it holds no attributes.
+  const next = attributes && typeof attributes === "object" ? attributes : {};
+
+  const toSet: Record<string, string> = {};
+  for (const k of Object.keys(next)) {
+    if (prev[k] !== next[k]) toSet[k] = next[k]!;
   }
-  return parts.join("\n");
+  if (Object.keys(toSet).length > 0) {
+    setAttrs(toSet);
+  }
+
+  for (const k of Object.keys(prev)) {
+    if (!Object.prototype.hasOwnProperty.call(next, k)) {
+      removeAttribute(k);
+    }
+  }
+
+  return { ...next };
 }

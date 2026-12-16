@@ -24,6 +24,24 @@ describe("useTracewayAttributes", () => {
     expect(removeAttribute).not.toHaveBeenCalled();
   });
 
+  it("updates attributes when a multiline value becomes two keys", () => {
+    const { rerender } = renderHook(
+      (attrs: Record<string, string>) => useTracewayAttributes(attrs),
+      { initialProps: { note: "hello\nuser=alice" } as Record<string, string> },
+    );
+    rerender({ note: "hello", user: "alice" });
+    expect(setAttributes).toHaveBeenLastCalledWith({ note: "hello", user: "alice" });
+  });
+
+  it("removes a dropped key even if Object.prototype has the same name", () => {
+    const { rerender } = renderHook(
+      (attrs: Record<string, string>) => useTracewayAttributes(attrs),
+      { initialProps: { constructor: "widget" } as Record<string, string> },
+    );
+    rerender({});
+    expect(removeAttribute).toHaveBeenCalledWith("constructor");
+  });
+
   it("only sends deltas when keys/values change", () => {
     const { rerender } = renderHook(
       ({ attrs }: { attrs: Record<string, string> }) =>
@@ -46,7 +64,7 @@ describe("useTracewayAttributes", () => {
     const { rerender } = renderHook(
       ({ attrs }: { attrs: Record<string, string> }) =>
         useTracewayAttributes(attrs),
-      { initialProps: { attrs: { userId: "1", tenant: "acme" } } },
+      { initialProps: { attrs: { userId: "1", tenant: "acme" } as Record<string, string> } },
     );
     setAttributes.mockClear();
     removeAttribute.mockClear();

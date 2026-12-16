@@ -100,7 +100,7 @@ describe("hooks", () => {
   });
 
   it("useTracewayAttributes never breaks the app's render or effects (JS2-17)", () => {
-    // A Symbol cannot be written into the fingerprint; a string after an object has no keys to look up.
+    // Neither a Symbol value nor a string in place of a map should break the effect.
     const { rerender, unmount } = renderHook(
       ({ attributes }: { attributes: unknown }) => useTracewayAttributes(attributes as never),
       { initialProps: { attributes: { plan: "pro" } as unknown } },

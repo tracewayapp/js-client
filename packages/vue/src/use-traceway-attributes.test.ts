@@ -94,6 +94,21 @@ describe("useTracewayAttributes (Vue)", () => {
     expect(removeAttribute).toHaveBeenCalledWith("tenant");
   });
 
+  it("removes a dropped key even if Object.prototype has the same name", async () => {
+    const source = ref<Record<string, string>>({ constructor: "widget" });
+    const app = createApp({
+      setup() {
+        useTracewayAttributes(source);
+        return () => h("div");
+      },
+    });
+    app.mount(document.createElement("div"));
+    source.value = {};
+    await nextTick();
+    expect(removeAttribute).toHaveBeenCalledWith("constructor");
+    app.unmount();
+  });
+
   it("removes every owned key on unmount", () => {
     const app = mountWith({ userId: "u_1", tenant: "acme" });
     removeAttribute.mockClear();

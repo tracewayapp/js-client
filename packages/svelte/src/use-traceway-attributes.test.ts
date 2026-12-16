@@ -57,6 +57,13 @@ describe("useTracewayAttributes (Svelte)", () => {
     expect(setAttributes).not.toHaveBeenCalled();
   });
 
+  it("removes a dropped key even if Object.prototype has the same name", () => {
+    const sync = useTracewayAttributes();
+    sync({ constructor: "widget" });
+    sync({});
+    expect(removeAttribute).toHaveBeenCalledWith("constructor");
+  });
+
   it("clears all owned keys on destroy", () => {
     const sync = useTracewayAttributes();
     sync({ userId: "1", tenant: "acme" });

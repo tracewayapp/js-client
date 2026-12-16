@@ -64,7 +64,7 @@ export function useTracewayAttributes(): (
       }
 
       for (const k of Object.keys(prev)) {
-        if (!(k in next)) {
+        if (!Object.prototype.hasOwnProperty.call(next, k)) {
           removeAttribute(k);
         }
       }

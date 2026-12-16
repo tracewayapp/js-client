@@ -22,24 +22,14 @@ export function useTracewayAttributes(
   attributes: Record<string, string> | null | undefined,
 ): void {
   // Persist across renders so the cleanup-on-unmount effect can see what
-  // keys this hook touched, regardless of which dep the diff fired on.
+  // keys this hook touched.
   const prevRef = useRef<Record<string, string>>({});
-
-  // Stable string repr — re-runs the diff only when key/value content
-  // changes, not when the parent re-renders with a new object reference.
-  // During render: a value it cannot write (a Symbol) must not unmount the app (CONTRACT §13.1).
-  const fingerprint = guarded(
-    "useTracewayAttributes",
-    () => stableFingerprint(attributes),
-    "",
-  );
 
   useEffect(() => {
     guarded("useTracewayAttributes", () => {
       prevRef.current = syncAttributes(prevRef.current, attributes);
     });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [fingerprint]);
+  });
 
   // Cleanup on unmount — remove only what the hook currently owns.
   useEffect(() => {
@@ -69,22 +59,10 @@ function syncAttributes(
   }
 
   for (const k of Object.keys(prev)) {
-    if (!(k in next)) {
+    if (!Object.prototype.hasOwnProperty.call(next, k)) {
       removeAttribute(k);
     }
   }
 
   return { ...next };
-}
-
-function stableFingerprint(
-  attributes: Record<string, string> | null | undefined,
-): string {
-  if (!attributes) return "";
-  const keys = Object.keys(attributes).sort();
-  const parts: string[] = [];
-  for (const k of keys) {
-    parts.push(`${k}=${attributes[k]}`);
-  }
-  return parts.join("\n");
 }
