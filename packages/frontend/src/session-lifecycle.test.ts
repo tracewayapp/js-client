@@ -61,6 +61,28 @@ describe("SessionLifecycle", () => {
     lc.uninstall();
   });
 
+  it.each([
+    { inactivityMs: 5_000, maxDurationMs: 60_000, endOffset: 0 },
+    { inactivityMs: 60_000, maxDurationMs: 5_000, endOffset: 5_000 },
+  ])("expires a session before input between timer checks ($endOffset)", (limits) => {
+    const onEnd = vi.fn();
+    const onRestart = vi.fn();
+    const lc = new SessionLifecycle({
+      ...limits,
+      onSessionEnd: onEnd,
+      onSessionRestart: onRestart,
+    });
+    lc.install();
+    const start = Date.now();
+    vi.advanceTimersByTime(5_000);
+    lc.markActivity();
+    lc.markActivity();
+    lc.uninstall();
+    expect(onEnd).toHaveBeenCalledExactlyOnceWith(start + limits.endOffset);
+    expect(onRestart).toHaveBeenCalledOnce();
+    expect(lc.startedAt().getTime()).toBe(Date.now());
+  });
+
   it("markActivity resets the inactivity timer", () => {
     const onEnd = vi.fn();
     const lc = new SessionLifecycle({

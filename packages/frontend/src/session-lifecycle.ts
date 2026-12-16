@@ -111,6 +111,8 @@ export class SessionLifecycle {
    * every DOM mutation/input rrweb captures becomes an activity tick here.
    */
   markActivity(): void {
+    // Input can arrive after expiry but before the next timer check.
+    this.tick();
     this.lastActivityMs = Date.now();
     if (this.ended && !this.unloaded) {
       this.restart();
