@@ -89,12 +89,12 @@ export function globMatch(value: string, pattern: string): boolean {
   let star = -1;
   let mark = 0;
   while (ti < t.length) {
-    if (pi < p.length && (p[pi] === "?" || p[pi] === t[ti])) {
-      ti++;
-      pi++;
-    } else if (pi < p.length && p[pi] === "*") {
+    if (p[pi] === "*") {
       star = pi++;
       mark = ti;
+    } else if (p[pi] === "?" || p[pi] === t[ti]) {
+      ti++;
+      pi++;
     } else if (star >= 0) {
       pi = star + 1;
       ti = ++mark;

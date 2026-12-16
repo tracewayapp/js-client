@@ -17,6 +17,12 @@ describe("log-line operators", () => {
     expect(globMatch("", "*")).toBe(true);
   });
 
+  it("matches redacted log text beginning with a literal asterisk", () => {
+    const lookup = fields({ body: "****1234 declined" });
+    expect(matches({ key: "body", op: "glob", value: "*declined" }, lookup)).toBe(true);
+    expect(matches({ key: "body", op: "glob", value: "*approved" }, lookup)).toBe(false);
+  });
+
   it("stays fast on inputs that make backtracking regexes explode", () => {
     const line = "a".repeat(10_000);
     const started = performance.now();
