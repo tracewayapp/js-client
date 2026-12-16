@@ -17,6 +17,16 @@ import type { TracewayModuleOptions } from "./traceway.interfaces.js";
 
 const BODY_LIMIT = 64 * 1024;
 
+function recordJson(attributes: Record<string, string>, key: string, value: unknown): void {
+  try {
+    const json = JSON.stringify(value);
+    if (json !== undefined)
+      attributes[key] = key === "body" ? json.slice(0, BODY_LIMIT) : json;
+  } catch {
+    // Middleware can add circular references or BigInts. Skip just this field.
+  }
+}
+
 @Catch()
 export class TracewayExceptionFilter implements ExceptionFilter {
   constructor(
@@ -90,15 +100,14 @@ export class TracewayExceptionFilter implements ExceptionFilter {
     if (recordingFields.includes("query")) {
       const query = request.query;
       if (Object.keys(query).length > 0) {
-        attributes["query"] = JSON.stringify(query);
+        recordJson(attributes, "query", query);
       }
     }
 
     if (recordingFields.includes("body")) {
       const contentType = request.get("content-type") || "";
       if (contentType.includes("application/json") && request.body) {
-        const bodyStr = JSON.stringify(request.body);
-        attributes["body"] = bodyStr.slice(0, BODY_LIMIT);
+        recordJson(attributes, "body", request.body);
       }
     }
 
@@ -106,7 +115,7 @@ export class TracewayExceptionFilter implements ExceptionFilter {
       const headers = { ...request.headers };
       delete headers["authorization"];
       delete headers["cookie"];
-      attributes["headers"] = JSON.stringify(headers);
+      recordJson(attributes, "headers", headers);
     }
 
     const traceId = getTraceId();

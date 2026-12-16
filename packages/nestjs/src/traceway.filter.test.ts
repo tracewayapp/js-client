@@ -11,7 +11,7 @@ import type { TracewayModuleOptions } from "./traceway.interfaces.js";
 vi.mock("@tracewayapp/backend", () => ({
   captureExceptionWithAttributes: vi.fn(),
   getTraceId: vi.fn(() => "trace-123"),
-  getTraceContext: vi.fn(() => null),
+  getTraceContext: vi.fn(() => undefined),
 }));
 
 function createRequest(overrides: Record<string, unknown> = {}) {
@@ -62,7 +62,7 @@ function setup(options: Partial<TracewayModuleOptions> = {}) {
 describe("TracewayExceptionFilter", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(getTraceContext).mockReturnValue(null);
+    vi.mocked(getTraceContext).mockReturnValue(undefined);
     vi.mocked(getTraceId).mockReturnValue("trace-123");
   });
 
@@ -195,6 +195,35 @@ describe("TracewayExceptionFilter", () => {
     expect(parsedHeaders).not.toHaveProperty("authorization");
     expect(parsedHeaders).not.toHaveProperty("cookie");
     expect(parsedHeaders["x-custom"]).toBe("value");
+  });
+
+  it("still sends the error response if the request body cannot be serialized", () => {
+    const req = createRequest({
+      body: { id: 1n },
+      headers: { "content-type": "application/json" },
+    });
+    const res = createResponse();
+    const error = new Error("failed");
+    setup({ onErrorRecording: ["body"] }).catch(error, createHost(req, res));
+    expect(res.status).toHaveBeenCalledWith(500);
+    expect(captureExceptionWithAttributes).toHaveBeenCalledWith(
+      error,
+      expect.not.objectContaining({ body: expect.anything() }),
+      "trace-123",
+    );
+  });
+
+  it("omits a circular query and keeps the remaining attributes", () => {
+    const query: Record<string, unknown> = {};
+    query.self = query;
+    const res = createResponse();
+    setup({ onErrorRecording: ["query", "url"] }).catch(
+      new Error("failed"), createHost(createRequest({ query }), res),
+    );
+    expect(res.status).toHaveBeenCalledWith(500);
+    const attrs = vi.mocked(captureExceptionWithAttributes).mock.calls[0][1]!;
+    expect(attrs.url).toBe("/test");
+    expect(attrs).not.toHaveProperty("query");
   });
 
   it("merges trace context attributes", () => {
