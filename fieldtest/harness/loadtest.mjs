@@ -11,14 +11,16 @@
 // navigation start -> FM_READY (M-ST-1) and -> FM_FULLY (M-ST-2), the probe's FCP, LCP and total blocking time up to
 // FM_FULLY (M-ST-3) and the transfer size of the SDK's chunks (M-NET-3); wait 5 s; close. Each load is a run folder
 // <platform>/runs/<run-id>/ with scenario "S0-startup" and block = round, so tools/stats/summarize.mjs pairs them.
+// Keep the raw gateway directory private. Results omit authorization, but
+// captured traffic, body files and driver input can still include test data.
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { contextOptions, DEVICES, launchChromium } from "./lib/chrome.mjs";
 import { makeRng } from "../app/src/rng.ts";
-import { gateway } from "./lib/gateway.mjs";
+import { exportResults, gateway } from "./lib/gateway.mjs";
 import { ensureDist, startServer, DEFAULT_PORT } from "./serve.mjs";
-import { GATEWAY_TOOLS, HARNESS_DIR, hex4, mkdirp, parseArgs, readJson, REPO_DIR, round, SFT_DIR, sleep, writeJson } from "./lib/util.mjs";
+import { HARNESS_DIR, hex4, mkdirp, parseArgs, readJson, REPO_DIR, round, SFT_DIR, sleep, writeJson } from "./lib/util.mjs";
 
 const { journeyHash, fixturesHash } = await import("./lib/hashes.mjs");
 const args = parseArgs(process.argv.slice(2), { defaults: { variants: "off,off2,core,buffer,stream,stream-img", device: "phone", round: "1" }, flags: ["retry"] });
@@ -87,7 +89,7 @@ async function oneLoad(variant, order) {
   if (ledgerDir) {
     await gateway.quiet(runId, 3000, 30000).catch(() => {});
     try {
-      execFileSync(process.execPath, [path.join(GATEWAY_TOOLS, "ledger.mjs"), "export", "--ledger", ledgerDir, "--run", runId, "--to", outDir, "--no-bodies"], { stdio: "pipe", timeout: 60000 });
+      exportResults(ledgerDir, runId, outDir, false);
     } catch {}
   }
   const sdk = sdkCommit();

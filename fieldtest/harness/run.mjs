@@ -9,19 +9,22 @@
 // Run it through tools/bin/benchrun (it takes the machine-wide lock), pinned to the driver cores:
 //   tools/bin/benchrun taskset -c 2,3 node fieldtest/harness/run.mjs …
 // Writes results/<campaign>/web/runs/<run-id>/ (evidence: web/evidence/<run-id>/, profiled: web/attribution/).
+// Keep the raw gateway directory private. Results omit authorization, but
+// captured traffic, body files and driver input can still include test data.
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync, spawn } from "node:child_process";
 import { contextOptions, DEVICES, launchChromium, processTree, rendererPid } from "./lib/chrome.mjs";
 import { Driver, LATE_MS } from "./lib/driver.mjs";
-import { gateway, listenerPids } from "./lib/gateway.mjs";
+import { exportResults, gateway, listenerPids } from "./lib/gateway.mjs";
 import { computeMetrics } from "./lib/metrics.mjs";
 import { cpuMs, Sampler, threadCpuMs, treeCpuMs } from "./lib/sampler.mjs";
 import { ensureDist, startServer, DEFAULT_PORT } from "./serve.mjs";
 import { hidePage, VISIBILITY_METHOD } from "./lib/visibility.mjs";
-import { FIELDTEST_DIR, GATEWAY_TOOLS, HARNESS_DIR, hex4, LineLog, mkdirp, parseArgs, readJson, REPO_DIR, SFT_DIR, SHARED_DIR, sleep, TOOLS_DIR, writeJson } from "./lib/util.mjs";
+import { FIELDTEST_DIR, HARNESS_DIR, hex4, LineLog, mkdirp, parseArgs, readJson, REPO_DIR, SFT_DIR, SHARED_DIR, sleep, TOOLS_DIR, writeJson } from "./lib/util.mjs";
 import { fixturesHash, journeyHash } from "./lib/hashes.mjs";
 import { flashSync } from "./lib/sync.mjs";
+import { encodeScreen } from "./lib/video.mjs";
 
 const args = parseArgs(process.argv.slice(2), {
   defaults: { device: "mobile4x", block: "0", chart: "canvas", sampler: "shared", order: "0" },
@@ -114,6 +117,13 @@ async function main() {
   browser = await launchChromium();
   browserVersion = browser.version();
   const context = await browser.newContext(contextOptions(args.device));
+  const origin = `http://127.0.0.1:${DEFAULT_PORT}`;
+  if (scenario.launchSettings?.fmToken != null) {
+    // Also covers a fresh page after a kill. Do not send the token as a URL or referrer.
+    await context.addInitScript(({ origin, token }) => {
+      if (window === window.top && location.origin === origin) window.__fmLaunchToken = token;
+    }, { origin, token: String(scenario.launchSettings.fmToken) });
+  }
   await context.addInitScript({ path: path.join(HARNESS_DIR, "lib/probe.js") });
   const page = await context.newPage();
   const cdp = await context.newCDPSession(page);
@@ -150,9 +160,11 @@ async function main() {
     fmFixtures: `${GATEWAY}/fx`,
   });
   if (args.chart === "svg") q.set("fmChart", "svg");
-  for (const [k, v] of Object.entries(scenario.launchSettings ?? {})) q.set(k, String(v));
+  for (const [k, v] of Object.entries(scenario.launchSettings ?? {})) {
+    if (k !== "fmToken") q.set(k, String(v));
+  }
   if (args.remote === "1") q.set("fmRemote", "1");
-  const url = `http://127.0.0.1:${DEFAULT_PORT}/?${q}`;
+  const url = `${origin}/?${q}`;
   const navStart = Date.now();
   await page.goto(url, { waitUntil: "commit", timeout: 30000 });
   let markers = [];
@@ -307,10 +319,8 @@ async function main() {
         log(`after: deleteRule ${id} -> ${JSON.stringify(r).slice(0, 120)}`);
       }
   if (!args["no-gateway"] && ledgerDir) {
-    const ex = [path.join(GATEWAY_TOOLS, "ledger.mjs"), "export", "--ledger", ledgerDir, "--run", runId, "--to", outDir];
-    if (!evidence) ex.push("--no-bodies");
     try {
-      execFileSync(process.execPath, ex, { stdio: "pipe", timeout: 120000 });
+      exportResults(ledgerDir, runId, outDir, evidence);
     } catch (e) {
       log(`ledger export failed: ${String(e.stderr ?? e.message).slice(0, 300)}`);
     }
@@ -354,14 +364,8 @@ async function main() {
 
   let screen = null;
   if (evidence && fs.existsSync(video.file)) {
-    const mp4 = path.join(outDir, "screen.mp4");
-    try {
-      execFileSync("ffmpeg", ["-hide_banner", "-loglevel", "error", "-y", "-i", video.file, "-c:v", "libx264", "-crf", "23", "-maxrate", "2M", "-bufsize", "4M", "-pix_fmt", "yuv420p", "-r", "25", "-movflags", "+faststart", mp4], { stdio: "inherit", timeout: 600000 });
-    } catch (e) {
-      log(`ffmpeg failed: ${e.message}`);
-    }
     screen = {
-      file: "screen.mp4",
+      file: encodeScreen(video.file, log),
       // Video time 0 is the first frame the recorder received; Playwright stamps each frame with the compositor's
       // frame-swap wall time, the clock of Date.now() in the page and of the SDK's event timestamps.
       startEpochMs: video.frames[0] ?? null,

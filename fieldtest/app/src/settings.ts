@@ -1,5 +1,7 @@
 /**
- * Launch settings (02-APP-SPEC.md §6), read from the query string once, before anything else runs.
+ * Launch settings (02-APP-SPEC.md §6), read once before anything else runs.
+ * The driver supplies fmToken in the page context. Manual URLs still work, but the
+ * first HTTP request can contain the token. Use disposable test values only.
  * `fmTarget` and `fmCampaign` are additions of the browser build: they fill the `fm.target` and `fm.campaign`
  * attributes the spec asks for, which have no launch setting of their own.
  */
@@ -22,8 +24,22 @@ export interface LaunchSettings {
 
 const VARIANTS: readonly Variant[] = ["core", "buffer", "stream", "stream-img", "stream-noimg"];
 
+declare global {
+  interface Window {
+    __fmLaunchToken?: string;
+  }
+}
+
 function read(): LaunchSettings {
+  const injected = typeof window !== "undefined" ? window.__fmLaunchToken : undefined;
+  if (injected !== undefined) delete window.__fmLaunchToken;
   const q = new URLSearchParams(typeof location === "undefined" ? "" : location.search);
+  // Keep the launch value out of the router, session attributes and replay.
+  if (q.has("fmToken")) {
+    const url = new URL(location.href);
+    url.searchParams.delete("fmToken");
+    history.replaceState(history.state, "", url);
+  }
   const id = (v: string | null, fallback: string) => (v && /^[A-Za-z0-9._-]+$/.test(v) ? v : fallback);
   const variant = q.get("fmVariant") as Variant | null;
   return {
@@ -32,7 +48,7 @@ function read(): LaunchSettings {
     scenario: id(q.get("fmScenario"), "none"),
     baseUrl: (q.get("fmBaseUrl") || "http://127.0.0.1:18190").replace(/\/+$/, ""),
     fixtures: (q.get("fmFixtures") || "http://127.0.0.1:18190/fx").replace(/\/+$/, ""),
-    token: q.get("fmToken") || "shop-dev-token",
+    token: injected || q.get("fmToken") || "shop-dev-token",
     evidence: q.get("fmEvidence") === "1",
     chart: q.get("fmChart") === "svg" ? "svg" : "canvas",
     remote: q.get("fmRemote") === "1",

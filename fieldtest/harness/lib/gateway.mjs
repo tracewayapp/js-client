@@ -1,7 +1,10 @@
 // The harness side of the shared gateway on 127.0.0.1:18190 (01-PLAN.md §4.2). The control routes and the ledger
 // format are Agent 1's; this adapter is the only place that knows them.
 import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { execFileSync } from "node:child_process";
+import { GATEWAY_TOOLS } from "./util.mjs";
 
 const base = () => (process.env.FM_GATEWAY ?? "http://127.0.0.1:18190").replace(/\/+$/, "");
 
@@ -47,4 +50,36 @@ export function listenerPids(ports) {
     /* ss missing */
   }
   return [...pids].filter((p) => fs.existsSync(`/proc/${p}`));
+}
+
+/** Prepare safe input before the shared exporter writes its first result file. */
+export function exportResults(ledgerDir, runId, outDir, evidence) {
+  const staged = fs.mkdtempSync(path.join(os.tmpdir(), "fm-ledger-"));
+  try {
+    for (const suffix of [".jsonl", ".forward.jsonl", ".fx.jsonl"]) {
+      const file = path.join(ledgerDir, runId + suffix);
+      if (!fs.existsSync(file)) continue;
+      const lines = fs.readFileSync(file, "utf8").split("\n").filter(Boolean);
+      const safe = lines.map((line, index) => {
+        let row;
+        try {
+          row = JSON.parse(line);
+        } catch {
+          // A SyntaxError can quote the original request headers.
+          throw new Error("Invalid " + path.basename(file) + " at row " + (index + 1));
+        }
+        for (const key of Object.keys(row.headers ?? {})) {
+          if (key.toLowerCase() === "authorization") delete row.headers[key];
+        }
+        if (suffix !== ".fx.jsonl" && row.body) row.body = path.relative(staged, path.join(ledgerDir, row.body));
+        return JSON.stringify(row) + "\n";
+      });
+      fs.writeFileSync(path.join(staged, "export" + suffix), safe.join(""));
+    }
+    const args = [path.join(GATEWAY_TOOLS, "ledger.mjs"), "export", "--ledger", staged, "--run", "export", "--to", outDir];
+    if (!evidence) args.push("--no-bodies");
+    execFileSync(process.execPath, args, { stdio: "pipe", timeout: 120000 });
+  } finally {
+    fs.rmSync(staged, { recursive: true, force: true });
+  }
 }
