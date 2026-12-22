@@ -912,4 +912,49 @@ describe("TracewayFrontendClient", () => {
     client.captureException(new Error("sampled out"));
     expect(events(await exported(), "exception")).toHaveLength(0);
   });
+
+  it("emits and flushes session.end before flushing metrics on unload", () => {
+    start();
+    const order: string[] = [];
+    const origEmit = (client as any).emitSessionEvent.bind(client);
+    vi.spyOn(client as any, "emitSessionEvent").mockImplementation(
+      (...args: unknown[]) => {
+        order.push(`emit:${args[0]}`);
+        return origEmit(...args);
+      },
+    );
+    vi.spyOn((client as any).logSink, "forceFlush").mockImplementation(() => {
+      order.push("logSink.forceFlush");
+      return Promise.resolve();
+    });
+    vi.spyOn((client as any).metrics, "flush").mockImplementation((unloading: boolean) => {
+      order.push(`metrics.flush(${unloading})`);
+    });
+    const session = (client as any).sessions.current();
+    (client as any).onSessionEnd(session, Date.now(), true);
+    expect(order.indexOf("emit:session.end")).toBeLessThan(
+      order.indexOf("metrics.flush(true)"),
+    );
+    expect(order.indexOf("logSink.forceFlush")).toBeLessThan(
+      order.indexOf("metrics.flush(true)"),
+    );
+  });
+
+  it("drains tracewayPersistence outbox as well as primary persistence outbox on visible", () => {
+    start();
+    const primaryDrain = vi.fn(() => Promise.resolve());
+    const tracewayDrain = vi.fn(() => Promise.resolve());
+    (client as any).persistence = {
+      exporterOutbox: () => ({ drain: primaryDrain }),
+      stop: () => {},
+    };
+    (client as any).tracewayPersistence = {
+      exporterOutbox: () => ({ drain: tracewayDrain }),
+      stop: () => {},
+    };
+
+    (client as any).onVisible();
+    expect(primaryDrain).toHaveBeenCalledOnce();
+    expect(tracewayDrain).toHaveBeenCalledOnce();
+  });
 });

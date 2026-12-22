@@ -456,4 +456,30 @@ describe("ControlState", () => {
     state.applyRemote(null);
     expect(state.modeFor("errors")).toBe("stream");
   });
+
+  it("reports whether an active override requests replay streaming via hasReplayOverride", () => {
+    let now = 1_000;
+    const state = new ControlState(defaultSettings(), ceilingsFrom(), () => now);
+    expect(state.hasReplayOverride()).toBe(false);
+
+    state.setOverrides("signals-only", [
+      { signals: ["*"], replay: false, untilMs: 2_000 },
+    ]);
+    expect(state.hasReplayOverride()).toBe(false);
+
+    state.setOverrides("remote", [
+      { signals: ["*"], replay: true, untilMs: 2_000 },
+    ]);
+    expect(state.hasReplayOverride()).toBe(true);
+
+    // Kill switch disables replay overrides too.
+    state.applyRemote({ enabled: false });
+    expect(state.hasReplayOverride()).toBe(false);
+    state.applyRemote(null);
+    expect(state.hasReplayOverride()).toBe(true);
+
+    // Expired override is cleared.
+    now = 2_001;
+    expect(state.hasReplayOverride()).toBe(false);
+  });
 });

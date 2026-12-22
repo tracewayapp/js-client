@@ -111,4 +111,41 @@ describe("tracewayDebugIds idempotency and asset filtering", () => {
     expect(out).not.toBeNull();
     expect(out!.code).toContain("_tracewayDebugIdIdentifier");
   });
+
+  it("matches an existing debugId already present in the .map file", async () => {
+    const EXISTING_ID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+    const plugin = tracewayDebugIds();
+    const rendered = plugin.renderChunk("export const x = 1;\n", {
+      fileName: "bundle.js",
+    })!;
+    const outDir = join(dir, "preexisting");
+    await writeFile(join(dir, "placeholder"), "");
+    const { mkdir } = await import("node:fs/promises");
+    await mkdir(outDir, { recursive: true });
+    await writeFile(join(outDir, "bundle.js"), rendered.code);
+    await writeFile(
+      join(outDir, "bundle.js.map"),
+      JSON.stringify({ version: 3, debugId: EXISTING_ID, mappings: "" }),
+    );
+
+    await plugin.writeBundle(
+      { dir: outDir },
+      {
+        "bundle.js": {
+          type: "chunk",
+          code: rendered.code,
+          sourcemapFileName: "bundle.js.map",
+        },
+      },
+    );
+
+    const finalCode = await readFile(join(outDir, "bundle.js"), "utf8");
+    const finalMap = JSON.parse(
+      await readFile(join(outDir, "bundle.js.map"), "utf8"),
+    );
+    expect(finalMap.debugId).toBe(EXISTING_ID);
+    expect(extractDebugIdFromSource(finalCode)).toBe(EXISTING_ID);
+    expect(finalCode).toContain(`//# debugId=${EXISTING_ID}`);
+    expect(finalCode).toContain(`traceway-dbid-${EXISTING_ID}`);
+  });
 });

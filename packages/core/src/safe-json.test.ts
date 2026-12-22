@@ -99,4 +99,15 @@ describe("the work one console line may cost", () => {
     expect(safeJson({ body: long, more: [long, long] }).length).toBeLessThanOrEqual(16_384 + 64);
     expect(JSON.parse(safeJson({ body: long, id: 4 })).id).toBe(4);
   });
+
+  it("preserves own __proto__ properties without dropping them or mutating prototypes", () => {
+    const parsedObj = JSON.parse('{"__proto__":{"admin":true},"ok":1}');
+    expect(safeJson(parsedObj)).toBe('{"__proto__":{"admin":true},"ok":1}');
+
+    const primitiveProto = Object.defineProperty({ a: 2 }, "__proto__", {
+      value: "literal",
+      enumerable: true,
+    });
+    expect(safeJson(primitiveProto)).toBe('{"a":2,"__proto__":"literal"}');
+  });
 });

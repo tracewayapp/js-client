@@ -3,11 +3,13 @@ import { describe, expect, it } from "vitest";
 import {
   addDebugIdComment,
   addDebugIdToMap,
+  extractDebugIdFromMap,
   extractDebugIdFromSource,
   getDebugIdSnippet,
   getInjectionOffset,
   hasDebugIdComment,
   isValidDebugId,
+  replaceDebugIdInSource,
   stringToDebugId,
 } from "./debug-id";
 
@@ -98,6 +100,25 @@ describe("addDebugIdToMap", () => {
   it("keeps an existing debugId", () => {
     const original = JSON.stringify({ version: 3, debugId: ID });
     expect(addDebugIdToMap(original, stringToDebugId("other"))).toBe(original);
+  });
+});
+
+describe("extractDebugIdFromMap and replaceDebugIdInSource", () => {
+  const OTHER = "395835f4-03e0-4436-80d3-136f0749a893";
+
+  it("extracts a valid debugId from source map JSON and ignores invalid or malformed maps", () => {
+    expect(extractDebugIdFromMap(JSON.stringify({ version: 3, debugId: ID }))).toBe(ID);
+    expect(extractDebugIdFromMap(JSON.stringify({ version: 3, debugId: "not-a-uuid" }))).toBeUndefined();
+    expect(extractDebugIdFromMap("{not json")).toBeUndefined();
+  });
+
+  it("rewrites an injected debugId in source without changing length", () => {
+    const snippet = getDebugIdSnippet(ID) + `\nconsole.log(1);\n//# debugId=${ID}\n`;
+    const rewritten = replaceDebugIdInSource(snippet, ID, OTHER);
+    expect(rewritten.length).toBe(snippet.length);
+    expect(extractDebugIdFromSource(rewritten)).toBe(OTHER);
+    expect(rewritten).toContain(`//# debugId=${OTHER}`);
+    expect(rewritten).not.toContain(ID);
   });
 });
 

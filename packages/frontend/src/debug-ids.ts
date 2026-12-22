@@ -8,10 +8,7 @@ function filenameFromStack(stack: string): string | undefined {
   for (const line of stack.split("\n")) {
     for (const pattern of FRAME_PATTERNS) {
       const match = line.match(pattern);
-      if (match) {
-        const parts = match[1].split("/");
-        return parts[parts.length - 1];
-      }
+      if (match) return match[1].replace(/[?#].*$/, "").split("/").pop();
     }
   }
   return undefined;
@@ -33,43 +30,33 @@ let cachedMap: Record<string, string> = {};
 export function collectDebugIds(): Record<string, string> | undefined {
   const g = globalThis as Record<string, unknown>;
   const registries = [g._tracewayDebugIds, g._sentryDebugIds].filter(isRegistry);
-  if (registries.length === 0) {
-    return undefined;
-  }
+  if (!registries.length) return undefined;
 
   let keyCount = 0;
-  for (const registry of registries) {
-    keyCount += Object.keys(registry).length;
-  }
+  for (const r of registries) keyCount += Object.keys(r).length;
   if (keyCount !== cachedKeyCount) {
     const map: Record<string, string> = {};
-    for (const registry of registries) {
-      for (const stackKey of Object.keys(registry)) {
-        const filename = filenameFromStack(stackKey);
-        if (filename && !(filename in map)) {
-          map[filename] = String(registry[stackKey]);
-        }
+    for (const r of registries) {
+      for (const [k, v] of Object.entries(r)) {
+        const f = filenameFromStack(k);
+        if (f && !(f in map)) map[f] = String(v);
       }
     }
     cachedKeyCount = keyCount;
     cachedMap = map;
   }
 
-  return Object.keys(cachedMap).length > 0 ? cachedMap : undefined;
+  return Object.keys(cachedMap).length ? cachedMap : undefined;
 }
 
 export function debugIdsForStackTrace(
   stackTrace: string,
 ): Record<string, string> | undefined {
   const all = collectDebugIds();
-  if (!all) {
-    return undefined;
-  }
+  if (!all) return undefined;
   let relevant: Record<string, string> | undefined;
-  for (const [filename, debugId] of Object.entries(all)) {
-    if (stackTrace.includes(filename)) {
-      (relevant ??= {})[filename] = debugId;
-    }
+  for (const [f, id] of Object.entries(all)) {
+    if (stackTrace.includes(f)) (relevant ??= {})[f] = id;
   }
   return relevant;
 }

@@ -35,14 +35,23 @@ export class TracewayExceptionFilter implements ExceptionFilter {
   ) {}
 
   catch(exception: unknown, host: ArgumentsHost): void {
-    const ctx = host.switchToHttp();
-    const request = ctx.getRequest<Request>();
-    const response = ctx.getResponse<Response>();
-
     const httpException = this.asHttpException(exception);
     const status = httpException
       ? httpException.getStatus()
       : HttpStatus.INTERNAL_SERVER_ERROR;
+
+    const hostType =
+      typeof host.getType === "function" ? host.getType() : "http";
+    if (hostType !== "http") {
+      if (status >= 500 || !httpException) {
+        this.captureError(exception);
+      }
+      return;
+    }
+
+    const ctx = host.switchToHttp();
+    const request = ctx.getRequest<Request>();
+    const response = ctx.getResponse<Response>();
 
     if (status >= 500 || !httpException) {
       this.captureError(exception, request);
@@ -78,7 +87,7 @@ export class TracewayExceptionFilter implements ExceptionFilter {
     return null;
   }
 
-  private captureError(exception: unknown, request: Request): void {
+  private captureError(exception: unknown, request?: Request): void {
     const error =
       exception instanceof Error ? exception : new Error(String(exception));
 
@@ -89,33 +98,39 @@ export class TracewayExceptionFilter implements ExceptionFilter {
       Object.assign(attributes, traceCtx.attributes);
     }
 
-    attributes["user agent"] = request.get("user-agent") || "";
+    if (request) {
+      attributes["user agent"] =
+        typeof request.get === "function" ? request.get("user-agent") || "" : "";
 
-    const recordingFields = this.options.onErrorRecording || [];
+      const recordingFields = this.options.onErrorRecording || [];
 
-    if (recordingFields.includes("url")) {
-      attributes["url"] = request.path;
-    }
-
-    if (recordingFields.includes("query")) {
-      const query = request.query;
-      if (Object.keys(query).length > 0) {
-        recordJson(attributes, "query", query);
+      if (recordingFields.includes("url")) {
+        attributes["url"] = request.path;
       }
-    }
 
-    if (recordingFields.includes("body")) {
-      const contentType = request.get("content-type") || "";
-      if (contentType.includes("application/json") && request.body) {
-        recordJson(attributes, "body", request.body);
+      if (recordingFields.includes("query") && request.query) {
+        const query = request.query;
+        if (Object.keys(query).length > 0) {
+          recordJson(attributes, "query", query);
+        }
       }
-    }
 
-    if (recordingFields.includes("headers")) {
-      const headers = { ...request.headers };
-      delete headers["authorization"];
-      delete headers["cookie"];
-      recordJson(attributes, "headers", headers);
+      if (recordingFields.includes("body")) {
+        const contentType =
+          typeof request.get === "function"
+            ? request.get("content-type") || ""
+            : "";
+        if (contentType.includes("application/json") && request.body) {
+          recordJson(attributes, "body", request.body);
+        }
+      }
+
+      if (recordingFields.includes("headers") && request.headers) {
+        const headers = { ...request.headers };
+        delete headers["authorization"];
+        delete headers["cookie"];
+        recordJson(attributes, "headers", headers);
+      }
     }
 
     const traceId = getTraceId();

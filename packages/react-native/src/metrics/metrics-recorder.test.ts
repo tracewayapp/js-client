@@ -1,4 +1,4 @@
-import { ControlState, ceilingsFrom, defaultSettings } from "@tracewayapp/core";
+import { ControlState, ceilingsFrom, defaultSettings, unitHash } from "@tracewayapp/core";
 import { describe, expect, it, vi } from "vitest";
 import { OtlpHttpSender } from "../otel/transport.js";
 import { MetricsRecorder } from "./metrics-recorder.js";
@@ -248,5 +248,55 @@ describe("MetricsRecorder", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("counts app.user.affected{issue=failed_request} even when the session is unsampled", async () => {
+    // Pick a session outside sampleRate=0.5 and an installation inside sampleRate=0.5.
+    const installationId = "01a226c9-ad11-77a4-b9aa-dcf98eb34dc6";
+    const installHash = unitHash(installationId);
+    // Find a session whose hash is higher than installHash so we can set sampleRate between them.
+    let unsampledSession = "";
+    for (let i = 0; i < 1000; i++) {
+      const candidate = `session-${i}`;
+      if (unitHash(candidate) > installHash + 0.05) {
+        unsampledSession = candidate;
+        break;
+      }
+    }
+    const sampleRate = Math.min(0.99, installHash + 0.02);
+    expect(unitHash(installationId)).toBeLessThan(sampleRate);
+    expect(unitHash(unsampledSession)).toBeGreaterThanOrEqual(sampleRate);
+
+    const stored = { value: null as string | null };
+    const { metrics, bodies, names } = recorder({
+      sampleRate,
+      session: unsampledSession,
+      stored,
+    });
+    metrics.onRequest(
+      span({ "server.address": "api.example.com", "error.type": "timeout" }),
+    );
+    metrics.flush();
+    await metrics.settled();
+    expect(bodies).toHaveLength(1);
+    expect(names(bodies[0]!).sort()).toEqual(["app.user", "app.user.affected"]);
+    const affected = bodies[0]!.resourceMetrics[0].scopeMetrics[0].metrics.find(
+      (m: { name: string }) => m.name === "app.user.affected",
+    );
+    expect(affected.sum.dataPoints[0].attributes).toEqual([
+      { key: "issue", value: { stringValue: "failed_request" } },
+    ]);
+    metrics.stop();
+  });
+
+  it("removes settled upload promises from the tracking set so memory does not grow", async () => {
+    const { metrics } = recorder();
+    for (let i = 0; i < 20; i++) {
+      metrics.count("cart.item_added");
+      metrics.flush();
+    }
+    await metrics.settled();
+    expect((metrics as any).uploads.size).toBe(0);
+    metrics.stop();
   });
 });

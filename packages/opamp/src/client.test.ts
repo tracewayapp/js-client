@@ -282,6 +282,26 @@ describe("OpampHttpClient", () => {
     await vi.advanceTimersByTimeAsync(1);
     expect(applied).toHaveLength(0);
   });
+
+  it("invokes onConnected after onRemoteConfig has applied the server's config", async () => {
+    const order: string[] = [];
+    responses.push(
+      reply(200, serverToAgent({ config: '{"schemaVersion":1}', hash: [42] })),
+    );
+    const { opamp } = client({
+      onRemoteConfig: () => {
+        order.push("onRemoteConfig");
+        return { applied: true };
+      },
+      onConnected: () => {
+        order.push("onConnected");
+      },
+    });
+    opamp.start();
+    await opamp.poll();
+    expect(order).toEqual(["onRemoteConfig", "onConnected"]);
+    opamp.stop();
+  });
 });
 
 describe("legacy capability detection", () => {

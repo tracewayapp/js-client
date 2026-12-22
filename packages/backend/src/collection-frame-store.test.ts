@@ -202,4 +202,114 @@ describe("CollectionFrameStore", () => {
 
     expect(fetch).toHaveBeenCalled();
   });
+
+  it("prevents concurrent duplicate uploads while a slow request is in flight", async () => {
+    vi.useFakeTimers();
+    try {
+      let resolveFetch!: (res: { status: number }) => void;
+      const fetchMock = vi.fn(
+        () => new Promise<{ status: number }>((resolve) => { resolveFetch = resolve; }),
+      );
+      vi.stubGlobal("fetch", fetchMock);
+      createStore({ collectionInterval: 100, uploadThrottle: 0, uploadTimeout: 10_000 });
+      store.addException({
+        traceId: null,
+        stackTrace: "Error: slow",
+        recordedAt: new Date().toISOString(),
+        isMessage: false,
+      });
+
+      // Advance past multiple collection intervals while the first upload is still pending.
+      await vi.advanceTimersByTimeAsync(500);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      resolveFetch({ status: 200 });
+      await vi.advanceTimersByTimeAsync(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("aborts a hung upload after uploadTimeout and allows later uploads", async () => {
+    vi.useFakeTimers();
+    try {
+      const fetchMock = vi
+        .fn()
+        .mockImplementationOnce(
+          (_url: string, init?: { signal?: AbortSignal }) =>
+            new Promise((_resolve, reject) => {
+              init?.signal?.addEventListener("abort", () =>
+                reject(new Error("aborted")),
+              );
+            }),
+        )
+        .mockResolvedValue({ status: 200 });
+      vi.stubGlobal("fetch", fetchMock);
+      createStore({ collectionInterval: 100, uploadThrottle: 0, uploadTimeout: 250 });
+      store.addException({
+        traceId: null,
+        stackTrace: "Error: timeout",
+        recordedAt: new Date().toISOString(),
+        isMessage: false,
+      });
+
+      // First tick rotates and starts the upload.
+      await vi.advanceTimersByTimeAsync(200);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      // Still hung before timeout: no duplicate call.
+      await vi.advanceTimersByTimeAsync(200);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      // Past timeout (250ms): first request aborts, inFlight resets, next tick retries.
+      await vi.advanceTimersByTimeAsync(200);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([400, 401, 403, 413, 422])(
+    "drops frames on permanent %i response instead of retrying every tick",
+    async (status) => {
+      vi.useFakeTimers();
+      try {
+        const fetchMock = vi.fn().mockResolvedValue({ status });
+        vi.stubGlobal("fetch", fetchMock);
+        createStore({ collectionInterval: 100, uploadThrottle: 0 });
+        store.addException({
+          traceId: null,
+          stackTrace: "Error: permanent",
+          recordedAt: new Date().toISOString(),
+          isMessage: false,
+        });
+
+        await vi.advanceTimersByTimeAsync(600);
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("retries frames on transient 500 responses", async () => {
+    vi.useFakeTimers();
+    try {
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce({ status: 500 })
+        .mockResolvedValueOnce({ status: 200 });
+      vi.stubGlobal("fetch", fetchMock);
+      createStore({ collectionInterval: 100, uploadThrottle: 0 });
+      store.addException({
+        traceId: null,
+        stackTrace: "Error: transient",
+        recordedAt: new Date().toISOString(),
+        isMessage: false,
+      });
+
+      await vi.advanceTimersByTimeAsync(500);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

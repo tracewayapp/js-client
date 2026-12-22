@@ -156,4 +156,18 @@ describe("installRejectionTracker", () => {
     expect(warn.mock.calls[0]![0]).toContain("Possible unhandled promise rejection (id: 3)");
     warn.mockRestore();
   });
+
+  it("returns an uninstall function that stops forwarding unhandled rejections", () => {
+    const onUnhandled = vi.fn();
+    let tracker: { onUnhandled(id: number, rejection: unknown): void } | undefined;
+    (globalThis as { HermesInternal?: unknown }).HermesInternal = {
+      enablePromiseRejectionTracker: (options: typeof tracker) => (tracker = options),
+    };
+    const undo = installRejectionTracker(onUnhandled);
+    tracker!.onUnhandled(1, new Error("before uninstall"));
+    expect(onUnhandled).toHaveBeenCalledTimes(1);
+    undo();
+    tracker!.onUnhandled(2, new Error("after uninstall"));
+    expect(onUnhandled).toHaveBeenCalledTimes(1);
+  });
 });

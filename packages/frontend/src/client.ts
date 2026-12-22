@@ -1657,21 +1657,21 @@ export class TracewayFrontendClient {
       appliedConfigHash: this.appliedConfigHash,
       describe: () => this.describe(),
       onRemoteConfig: (config) => this.applyRemoteConfig(config),
+      onConnected: () => this.confirmCaptures(),
       onUnavailable: () =>
         debugLog("remote config unavailable; local settings apply", undefined, true),
       // A server without remote config: the cached settings came from elsewhere.
       onUnsupported: () => {
         debugLog("this server has no remote config; local settings apply");
         this.control.applyRemote({});
+        this.confirmCaptures();
       },
-      onUnauthorized: () =>
-        debugLog("the project token was rejected; remote config is off"),
+      onUnauthorized: () => {
+        debugLog("the project token was rejected; remote config is off");
+        this.control.applyRemote({});
+      },
     });
     this.opamp.start();
-    void this.opamp.poll().then(
-      () => this.confirmCaptures(),
-      () => this.confirmCaptures(),
-    );
   }
 
   private confirmCaptures(): void {
@@ -1834,8 +1834,9 @@ export class TracewayFrontendClient {
       maskAllInputs: settings.replay.maskAllInputs,
       images: settings.replay.images,
       sessionSampled:
-        session !== null &&
-        unitHash(session.id) < settings.replay.sessionSampleRate,
+        this.control.hasReplayOverride() ||
+        (session !== null &&
+          unitHash(session.id) < settings.replay.sessionSampleRate),
       maxBytes: settings.buffer.replayMaxBytes,
       maxAgeMs: settings.buffer.maxAgeSeconds * 1000,
     });
@@ -2351,15 +2352,15 @@ export class TracewayFrontendClient {
   ): void {
     this.unloading = unloading;
     if (unloading) this.encoder.pageHidden();
-    // Before the session id changes: a batch carries one session's sample rate.
-    this.metrics.flush(unloading);
-    // The closing event leaves before the replay: an unloading page may send 64 KiB in all, and the request
-    // that goes over is the one that is lost.
+    // The closing event leaves before metrics and replay: an unloading page may send 64 KiB in all, and the
+    // request that goes over is the one that is lost.
     this.emitSessionEvent(EVENT_SESSION_END, session, endedAtMs);
     if (unloading) {
-      void this.logSink.forceFlush().catch(() => undefined);
-      void this.tracewaySink?.forceFlush().catch(() => undefined);
+      for (const sink of [this.logSink, this.tracewaySink])
+        void sink?.forceFlush().catch(() => undefined);
     }
+    // Before the session id changes: a batch carries one session's sample rate.
+    this.metrics.flush(unloading);
     this.replay.onSessionEnd(unloading);
     if (unloading) void this.flushQueued().catch(() => undefined);
   }
@@ -2378,7 +2379,8 @@ export class TracewayFrontendClient {
       this.opamp.millisSinceLastPoll() >= this.opamp.pollIntervalMs()
     )
       void this.opamp.poll();
-    void this.persistence.exporterOutbox()?.drain();
+    for (const p of [this.persistence, this.tracewayPersistence])
+      void p?.exporterOutbox()?.drain();
   }
 }
 

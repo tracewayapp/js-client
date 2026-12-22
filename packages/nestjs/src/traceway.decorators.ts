@@ -9,7 +9,7 @@ export function Span(name?: string): MethodDecorator {
     const originalMethod = descriptor.value;
     const spanName = name || String(propertyKey);
 
-    descriptor.value = function (...args: unknown[]) {
+    const wrapped = function (this: unknown, ...args: unknown[]) {
       const span = startSpan(spanName);
 
       try {
@@ -34,6 +34,33 @@ export function Span(name?: string): MethodDecorator {
         throw error;
       }
     };
+
+    if (typeof originalMethod === "function") {
+      Object.defineProperty(wrapped, "name", {
+        value: originalMethod.name,
+        configurable: true,
+      });
+      const reflect = Reflect as unknown as {
+        getMetadataKeys?: (t: object) => unknown[];
+        getMetadata?: (k: unknown, t: object) => unknown;
+        defineMetadata?: (k: unknown, v: unknown, t: object) => void;
+      };
+      if (
+        typeof reflect.getMetadataKeys === "function" &&
+        typeof reflect.getMetadata === "function" &&
+        typeof reflect.defineMetadata === "function"
+      ) {
+        for (const key of reflect.getMetadataKeys(originalMethod)) {
+          reflect.defineMetadata(
+            key,
+            reflect.getMetadata(key, originalMethod),
+            wrapped,
+          );
+        }
+      }
+    }
+
+    descriptor.value = wrapped;
 
     return descriptor;
   };

@@ -71,7 +71,11 @@ export class TracewayProvider extends Component<
   constructor(props: TracewayProviderProps) {
     super(props);
     if (props.token || !props.connectionString)
-      init({ ...props.options, token: props.token, baseUrl: props.baseUrl ?? props.options?.baseUrl });
+      init({
+        ...props.options,
+        token: props.token ?? props.options?.token,
+        baseUrl: props.baseUrl ?? props.options?.baseUrl,
+      });
     else init(props.connectionString, props.options);
   }
 

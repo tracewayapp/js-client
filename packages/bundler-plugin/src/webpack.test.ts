@@ -69,4 +69,138 @@ describe("TracewayDebugIdsWebpackPlugin", () => {
     expect(map.sources.some((s: string) => s.includes("entry.js"))).toBe(true);
     expect(map.mappings.length).toBeGreaterThan(0);
   });
+
+  it("handles asset.info.related.sourceMap as string[]", () => {
+    const assets = new Map<
+      string,
+      { name: string; code: string; info?: { related?: { sourceMap?: string | string[] } } }
+    >([
+      [
+        "app.js",
+        {
+          name: "app.js",
+          code: "console.log(1);\n",
+          info: { related: { sourceMap: ["app.js.map", "app.alt.map"] } },
+        },
+      ],
+      ["app.js.map", { name: "app.js.map", code: '{"version":3,"mappings":""}' }],
+      ["app.alt.map", { name: "app.alt.map", code: '{"version":3,"mappings":""}' }],
+    ]);
+
+    const stages: Array<{ stage: number; fn: () => void }> = [];
+    const compilation = {
+      hooks: {
+        processAssets: {
+          tap(opts: { name: string; stage: number }, fn: () => void) {
+            stages.push({ stage: opts.stage, fn });
+          },
+        },
+      },
+      getAssets: () =>
+        [...assets.values()].map((a) => ({
+          name: a.name,
+          info: a.info,
+          source: { source: () => a.code },
+        })),
+      getAsset: (name: string) => {
+        const a = assets.get(name);
+        return a
+          ? { name: a.name, info: a.info, source: { source: () => a.code } }
+          : undefined;
+      },
+      updateAsset: (name: string, src: { source(): string }) => {
+        const prev = assets.get(name)!;
+        assets.set(name, { ...prev, code: src.source() });
+      },
+    };
+
+    const compiler = {
+      webpack: {
+        Compilation: {
+          PROCESS_ASSETS_STAGE_ADDITIONS: -100,
+          PROCESS_ASSETS_STAGE_OPTIMIZE_TRANSFER: 3000,
+        },
+        sources: {
+          RawSource: class {
+            constructor(private readonly c: string) {}
+            source() {
+              return this.c;
+            }
+          },
+          ReplaceSource: class {
+            private c: string;
+            constructor(src: { source(): string }) {
+              this.c = src.source();
+            }
+            insert(pos: number, content: string) {
+              this.c = this.c.slice(0, pos) + content + this.c.slice(pos);
+            }
+            source() {
+              return this.c;
+            }
+          },
+        },
+      },
+      hooks: {
+        thisCompilation: {
+          tap(_name: string, fn: (c: typeof compilation) => void) {
+            fn(compilation);
+          },
+        },
+      },
+    };
+
+    new TracewayDebugIdsWebpackPlugin().apply(compiler);
+    stages.sort((a, b) => a.stage - b.stage).forEach((s) => s.fn());
+
+    const jsId = extractDebugIdFromSource(assets.get("app.js")!.code);
+    expect(jsId).toBeDefined();
+    expect(JSON.parse(assets.get("app.js.map")!.code).debugId).toBe(jsId);
+    expect(JSON.parse(assets.get("app.alt.map")!.code).debugId).toBe(jsId);
+  });
+
+  it("matches an existing debugId already present in the source map", async () => {
+    const EXISTING_ID = "11111111-2222-4333-8444-555555555555";
+    const entry = join(dir, "entry-existing.js");
+    await writeFile(entry, "export function run() { return 42; }\nconsole.log(run());\n");
+    const outDir = join(dir, "out-existing");
+
+    const preSeedMapPlugin = {
+      apply(compiler: webpack.Compiler) {
+        compiler.hooks.thisCompilation.tap("PreSeedMapDebugId", (compilation) => {
+          compilation.hooks.processAssets.tap(
+            {
+              name: "PreSeedMapDebugId",
+              stage: webpack.Compilation.PROCESS_ASSETS_STAGE_DEV_TOOLING + 1,
+            },
+            () => {
+              const mapAsset = compilation.getAsset("main.js.map");
+              if (!mapAsset) return;
+              const parsed = JSON.parse(mapAsset.source.source().toString());
+              parsed.debugId = EXISTING_ID;
+              compilation.updateAsset(
+                "main.js.map",
+                new compiler.webpack.sources.RawSource(JSON.stringify(parsed)),
+              );
+            },
+          );
+        });
+      },
+    };
+
+    await runWebpack({
+      mode: "production",
+      entry,
+      devtool: "source-map",
+      output: { path: outDir, filename: "main.js" },
+      plugins: [new TracewayDebugIdsWebpackPlugin(), preSeedMapPlugin],
+    });
+
+    const code = await readFile(join(outDir, "main.js"), "utf8");
+    const map = JSON.parse(await readFile(join(outDir, "main.js.map"), "utf8"));
+    expect(map.debugId).toBe(EXISTING_ID);
+    expect(extractDebugIdFromSource(code)).toBe(EXISTING_ID);
+    expect(code).toContain(`//# debugId=${EXISTING_ID}`);
+    expect(code).toContain(`traceway-dbid-${EXISTING_ID}`);
+  });
 });

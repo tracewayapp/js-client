@@ -64,6 +64,21 @@ describe("collectDebugIds", () => {
     ] = ID_B;
     expect(collectDebugIds()).toEqual({ "app.js": ID_A, "chunk.js": ID_B });
   });
+
+  it("strips ?query and #hash from script URLs in V8 and Firefox stack keys", () => {
+    g._tracewayDebugIds = {
+      "Error\n    at https://cdn.example.com/assets/app-abc.js?v=42&next=/a/b#section:1:50":
+        ID_A,
+      "@https://cdn.example.com/assets/vendor.js#cachebust=9:1:1": ID_B,
+    };
+    expect(collectDebugIds()).toEqual({
+      "app-abc.js": ID_A,
+      "vendor.js": ID_B,
+    });
+    expect(
+      debugIdsForStackTrace("TypeError: boom\nrun()\n    app-abc.js:1:99"),
+    ).toEqual({ "app-abc.js": ID_A });
+  });
 });
 
 describe("debugIdsForStackTrace", () => {

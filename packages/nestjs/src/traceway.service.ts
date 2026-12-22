@@ -78,8 +78,10 @@ export class TracewayService {
     endSpan(span, addToContext);
   }
 
-  measureTask(title: string, fn: () => void | Promise<void>): void {
-    measureTask(title, fn);
+  measureTask<T>(title: string, fn: () => Promise<T>): Promise<T>;
+  measureTask<T>(title: string, fn: () => T): T;
+  measureTask<T>(title: string, fn: () => T | Promise<T>): T | Promise<T> {
+    return measureTask(title, fn as () => T);
   }
 
   setTraceAttribute(key: string, value: string): void {

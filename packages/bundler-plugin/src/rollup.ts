@@ -5,10 +5,12 @@ import MagicString from "magic-string";
 import {
   addDebugIdComment,
   addDebugIdToMap,
+  extractDebugIdFromMap,
   extractDebugIdFromSource,
   getDebugIdSnippet,
   getInjectionOffset,
   hasDebugIdComment,
+  replaceDebugIdInSource,
   stringToDebugId,
 } from "./debug-id";
 
@@ -48,7 +50,7 @@ export function tracewayDebugIds(): TracewayDebugIdPlugin {
       if (code.includes("_tracewayDebugIdIdentifier")) {
         return null;
       }
-      const debugId = stringToDebugId(code);
+      const debugId = extractDebugIdFromSource(code) ?? stringToDebugId(code);
       const ms = new MagicString(code);
       ms.appendLeft(getInjectionOffset(code), getDebugIdSnippet(debugId));
       return { code: ms.toString(), map: ms.generateMap({ hires: "boundary" }) };
@@ -64,31 +66,52 @@ export function tracewayDebugIds(): TracewayDebugIdPlugin {
         if (output.type !== "chunk" || !JS_FILE_RE.test(fileName)) {
           continue;
         }
-        const debugId = extractDebugIdFromSource(output.code ?? "");
+        let debugId = extractDebugIdFromSource(output.code ?? "");
         if (!debugId) {
           continue;
         }
 
         const filePath = join(dir, fileName);
+        let code: string;
         try {
-          const code = await readFile(filePath, "utf8");
-          if (!hasDebugIdComment(code)) {
-            await writeFile(filePath, addDebugIdComment(code, debugId));
-          }
+          code = await readFile(filePath, "utf8");
         } catch {
           continue;
         }
 
         const mapFileName = output.sourcemapFileName ?? fileName + ".map";
         const mapPath = join(dir, mapFileName);
+        let mapJson: string | undefined;
         try {
-          const mapJson = await readFile(mapPath, "utf8");
+          mapJson = await readFile(mapPath, "utf8");
+        } catch {
+          mapJson = undefined;
+        }
+
+        let codeChanged = false;
+        if (mapJson !== undefined) {
+          const mapDebugId = extractDebugIdFromMap(mapJson);
+          if (mapDebugId && mapDebugId !== debugId) {
+            code = replaceDebugIdInSource(code, debugId, mapDebugId);
+            debugId = mapDebugId;
+            codeChanged = true;
+          }
+        }
+
+        if (!hasDebugIdComment(code)) {
+          code = addDebugIdComment(code, debugId);
+          codeChanged = true;
+        }
+
+        if (codeChanged) {
+          await writeFile(filePath, code);
+        }
+
+        if (mapJson !== undefined) {
           const patched = addDebugIdToMap(mapJson, debugId);
           if (patched !== mapJson) {
             await writeFile(mapPath, patched);
           }
-        } catch {
-          continue;
         }
       }
     },

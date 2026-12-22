@@ -255,4 +255,32 @@ describe("TracewayExceptionFilter", () => {
 
     expect(res.status).not.toHaveBeenCalled();
   });
+
+  it.each(["ws", "rpc", "graphql"])(
+    "captures exceptions safely for non-HTTP (%s) contexts without calling HTTP methods",
+    (hostType) => {
+      const switchToHttp = vi.fn(() => {
+        throw new TypeError("switchToHttp should not be called for non-HTTP");
+      });
+      const host = {
+        getType: () => hostType,
+        switchToHttp,
+      } as any;
+
+      vi.mocked(getTraceContext).mockReturnValue({
+        attributes: { tenant: "acme" },
+      } as any);
+
+      const error = new Error(`${hostType} failure`);
+      const filter = setup({ onErrorRecording: ["url", "query", "body", "headers"] });
+      expect(() => filter.catch(error, host)).not.toThrow();
+
+      expect(switchToHttp).not.toHaveBeenCalled();
+      expect(captureExceptionWithAttributes).toHaveBeenCalledWith(
+        error,
+        { tenant: "acme" },
+        "trace-123",
+      );
+    },
+  );
 });

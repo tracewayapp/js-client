@@ -91,8 +91,19 @@ export function safeJson(value: unknown): string {
       if (key.length > MAX_KEY_LENGTH) continue;
       const property = Object.getOwnPropertyDescriptor(v, key);
       // Functions are left out, as JSON leaves them out: a copied `toJSON` would run when the copy is written.
-      if (property && "value" in property && typeof property.value !== "function")
-        out[key] = copy(property.value);
+      if (property && "value" in property && typeof property.value !== "function") {
+        const copied = copy(property.value);
+        if (key === "__proto__") {
+          Object.defineProperty(out, key, {
+            value: copied,
+            enumerable: true,
+            configurable: true,
+            writable: true,
+          });
+        } else {
+          out[key] = copied;
+        }
+      }
     }
     parents.pop();
     return out;

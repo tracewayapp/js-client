@@ -95,6 +95,7 @@ import {
   EVENT_TRIGGER_FIRED,
   forgetJson,
   recordJson,
+  routeTemplate,
   ScreenState,
   severityNumberOf,
   TelemetryRouter,
@@ -134,6 +135,8 @@ const MAX_EMIT_DEPTH = 4;
 const MAX_BODY_CHARS = 16_384;
 /** Characters of one attribute value: an exception's message or stack, action data, an address. */
 const MAX_ATTRIBUTE_CHARS = 65_536;
+/** Bytes of app attributes sent in one OpAMP poll; the server refuses a poll larger than 64 KiB. */
+const MAX_DESCRIBED_BYTES = 56 * 1024;
 
 function cut(text: string): string {
   return typeof text === "string" && text.length > MAX_BODY_CHARS
@@ -603,10 +606,12 @@ export class TracewayReactNativeClient {
       }),
     );
     if (this.options.captureUnhandledRejections !== false)
-      installRejectionTracker((reason) =>
-        this.captureException(reason, {
-          "exception.mechanism": "unhandledrejection",
-        }),
+      this.undo.push(
+        installRejectionTracker((reason) =>
+          this.captureException(reason, {
+            "exception.mechanism": "unhandledrejection",
+          }),
+        ),
       );
     if (this.options.captureNetwork !== false)
       this.undo.push(
@@ -804,11 +809,9 @@ export class TracewayReactNativeClient {
 
   /** The route template of the screen shown, e.g. `/orders/:id`; null takes it off. */
   setRoute(template: string | null): void {
-    if (template === null) {
-      this.screen.route = null;
-    } else if (this.screen.path) {
-      this.screen.navigated(this.screen.path, Date.now(), template);
-    }
+    const route = routeTemplate(template);
+    this.screen.route = route;
+    if (route && this.screen.sinceMs === 0) this.screen.sinceMs = Date.now();
     this.replay.setScreen(this.screen.name());
   }
 
@@ -832,8 +835,10 @@ export class TracewayReactNativeClient {
     this.metrics.setDimension(key, value);
   }
 
+  // An attribute set to the value it has changes nothing: no session update, no remote config poll. An app may
+  // set its attributes on every render.
   setAttribute(key: string, value: string): void {
-    if (!key) return;
+    if (!key || this.globalAttributes[key] === value) return;
     this.globalAttributes[key] = value;
     this.refreshSession();
   }
@@ -841,7 +846,7 @@ export class TracewayReactNativeClient {
   setAttributes(attrs: Record<string, string>): void {
     let changed = false;
     for (const [key, value] of Object.entries(attrs ?? {})) {
-      if (!key) continue;
+      if (!key || this.globalAttributes[key] === value) continue;
       this.globalAttributes[key] = value;
       changed = true;
     }
@@ -1099,23 +1104,23 @@ export class TracewayReactNativeClient {
       fetchImpl: binaryFetch as unknown as typeof fetch,
       describe: () => this.describe(),
       onRemoteConfig: (config) => this.applyRemoteConfig(config),
+      onConnected: () => this.confirmCaptures(),
       onUnavailable: () =>
         debugLog("remote config unavailable; local settings apply", undefined, true),
       // A server without remote config: the cached settings came from elsewhere.
       onUnsupported: () => {
         debugLog("this server has no remote config; local settings apply");
         this.control.applyRemote({});
+        this.confirmCaptures();
       },
-      onUnauthorized: () =>
+      onUnauthorized: () => {
         debugLog(
           "the server refused remote config for this project (its token, or a project type without it); local settings apply",
-        ),
+        );
+        this.control.applyRemote({});
+      },
     });
     this.opamp.start();
-    void this.opamp.poll().then(
-      () => this.confirmCaptures(),
-      () => this.confirmCaptures(),
-    );
   }
 
   private confirmCaptures(): void {
@@ -1144,6 +1149,9 @@ export class TracewayReactNativeClient {
       else if (Array.isArray(value)) nonIdentifying[key] = value.map(String);
     }
     let count = 0;
+    // The server takes 64 KiB a poll and answers a larger one 413, every time: the app's attributes get 56 KiB of
+    // it, the first ones set.
+    let bytes = 0;
     for (const [key, value] of Object.entries(this.globalAttributes)) {
       if (count++ >= 64) break;
       // Set by the app without a type check, a value may be anything (`currentUser?.id` is undefined).
@@ -1152,8 +1160,11 @@ export class TracewayReactNativeClient {
         (typeof value === "string"
           ? value.length <= 1024
           : ["number", "boolean"].includes(typeof value))
-      )
+      ) {
+        bytes += utf8Length(key + value);
+        if (bytes > MAX_DESCRIBED_BYTES) break;
         nonIdentifying[key] = value;
+      }
     }
     const sessionId = this.sessions.currentId();
     if (sessionId) nonIdentifying[ATTR_SESSION_ID] = sessionId;
@@ -1273,8 +1284,9 @@ export class TracewayReactNativeClient {
       maskAllInputs: settings.replay.maskAllInputs,
       images: settings.replay.images,
       sessionSampled:
-        session !== null &&
-        unitHash(session.id) < settings.replay.sessionSampleRate,
+        this.control.hasReplayOverride() ||
+        (session !== null &&
+          unitHash(session.id) < settings.replay.sessionSampleRate),
       maxAgeMs: settings.buffer.maxAgeSeconds * 1000,
     });
   }
@@ -1770,6 +1782,7 @@ export class TracewayReactNativeClient {
         void this.opamp.poll();
       void this.logSender.flush();
       void this.spanSender.flush();
+      void this.metricsSender.flush();
       return;
     }
     if (state !== "background") return;

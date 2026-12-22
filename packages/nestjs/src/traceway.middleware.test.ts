@@ -5,6 +5,7 @@ import {
   setTraceResponseInfo,
   captureCurrentTrace,
   hasTraceContext,
+  traceContextStorage,
 } from "@tracewayapp/backend";
 import { TracewayMiddleware } from "./traceway.middleware.js";
 import type { TracewayModuleOptions } from "./traceway.interfaces.js";
@@ -15,6 +16,9 @@ vi.mock("@tracewayapp/backend", () => ({
   setTraceResponseInfo: vi.fn(),
   captureCurrentTrace: vi.fn(),
   hasTraceContext: vi.fn(() => false),
+  traceContextStorage: {
+    run: vi.fn((_ctx: unknown, fn: () => void) => fn()),
+  },
 }));
 
 function createReq(overrides: Record<string, unknown> = {}) {
@@ -204,5 +208,52 @@ describe("TracewayMiddleware", () => {
       expect.objectContaining({ clientIP: "10.0.0.1" }),
       expect.any(Function),
     );
+  });
+
+  it("includes req.baseUrl with req.route.path", () => {
+    const ctx = { endpoint: "", clientIP: "" };
+    vi.mocked(getTraceContext).mockReturnValue(ctx as any);
+
+    const req = createReq({
+      method: "POST",
+      baseUrl: "/api/v1",
+      path: "/users/42",
+      route: { path: "/users/:id" },
+    });
+    const res = createRes();
+    const next = vi.fn();
+
+    const middleware = setup();
+    middleware.use(req, res, next);
+    res.emit("finish");
+
+    expect(ctx.endpoint).toBe("POST /api/v1/users/:id");
+  });
+
+  it("captures trace context in closure so finish still records when ALS context is lost", () => {
+    const ctx = { endpoint: "", clientIP: "" };
+    // Inside withTraceContext, getTraceContext returns ctx; inside finish, ALS is lost (returns undefined).
+    vi.mocked(getTraceContext)
+      .mockReturnValueOnce(ctx as any)
+      .mockReturnValueOnce(undefined);
+
+    const req = createReq({
+      method: "GET",
+      baseUrl: "/api",
+      path: "/orders/9",
+      route: { path: "/orders/:id" },
+    });
+    const res = createRes({ "content-length": "512" });
+    res.statusCode = 200;
+    const next = vi.fn();
+
+    const middleware = setup();
+    middleware.use(req, res, next);
+    res.emit("finish");
+
+    expect(traceContextStorage.run).toHaveBeenCalledWith(ctx, expect.any(Function));
+    expect(ctx.endpoint).toBe("GET /api/orders/:id");
+    expect(setTraceResponseInfo).toHaveBeenCalledWith(200, 512);
+    expect(captureCurrentTrace).toHaveBeenCalledOnce();
   });
 });

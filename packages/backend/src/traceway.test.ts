@@ -54,6 +54,20 @@ describe("traceway", () => {
     ).not.toThrow();
   });
 
+  it.each([
+    ["test-token@https://example.com", "https://example.com/api/report"],
+    ["test-token@https://example.com/", "https://example.com/api/report"],
+    ["test-token@https://example.com/api", "https://example.com/api/report"],
+    ["test-token@https://example.com/api/report", "https://example.com/api/report"],
+    ["test-token@https://example.com/subpath/", "https://example.com/subpath/api/report"],
+    ["test-token@localhost:8080", "http://localhost:8080/api/report"],
+  ])("normalizes %s to %s when uploading", async (conn, expectedUrl) => {
+    init(conn);
+    captureMessage("hello");
+    await shutdown();
+    expect(fetch).toHaveBeenCalledWith(expectedUrl, expect.any(Object));
+  });
+
   it("should capture exception without error when initialized", () => {
     init("test-token@https://example.com/api/report");
     expect(() => captureException(new Error("test"))).not.toThrow();
@@ -193,24 +207,27 @@ describe("traceway", () => {
   });
 
   describe("measureTask", () => {
-    it("should execute sync function and capture task", () => {
+    it("should execute sync function, return its value, and capture task", () => {
       init("test-token@https://example.com/api/report");
       let executed = false;
-      measureTask("sync-task", () => {
+      const value = measureTask("sync-task", () => {
         executed = true;
+        return 42;
       });
       expect(executed).toBe(true);
+      expect(value).toBe(42);
     });
 
-    it("should execute async function and capture task", async () => {
+    it("should execute async function, return its promise, and capture task", async () => {
       init("test-token@https://example.com/api/report");
       let executed = false;
-      measureTask("async-task", async () => {
+      const value = await measureTask("async-task", async () => {
         await new Promise((r) => setTimeout(r, 5));
         executed = true;
+        return "done";
       });
-      await new Promise((r) => setTimeout(r, 20));
       expect(executed).toBe(true);
+      expect(value).toBe("done");
     });
 
     it("should rethrow sync errors", () => {
@@ -222,15 +239,43 @@ describe("traceway", () => {
       ).toThrow("sync error");
     });
 
-    it("should handle async errors gracefully", async () => {
+    it("should reject the returned promise on async error without UnhandledPromiseRejection and capture task + exception", async () => {
       init("test-token@https://example.com/api/report");
-      // measureTask doesn't return the promise, so we just verify it doesn't crash
-      measureTask("async-task-with-error", async () => {
-        await new Promise((r) => setTimeout(r, 5));
-        // In real usage, errors would be captured but the promise rejection
-        // is handled internally by measureTask
-      });
-      await new Promise((r) => setTimeout(r, 20));
+      const unhandled: unknown[] = [];
+      const onUnhandled = (reason: unknown) => unhandled.push(reason);
+      process.on("unhandledRejection", onUnhandled);
+      try {
+        await expect(
+          measureTask("async-task-with-error", async () => {
+            await new Promise((r) => setTimeout(r, 5));
+            throw new Error("async boom");
+          }),
+        ).rejects.toThrow("async boom");
+
+        // Flush microtasks/timers to verify no unhandledRejection fires
+        await new Promise((r) => setTimeout(r, 10));
+        expect(unhandled).toEqual([]);
+
+        await shutdown();
+        const call = vi.mocked(fetch).mock.calls[0]!;
+        const body = JSON.parse(
+          zlib.gunzipSync(Buffer.from(call[1]!.body as Uint8Array)).toString(),
+        );
+        const traces = body.collectionFrames.flatMap(
+          (f: { traces: Array<{ id: string; endpoint: string; isTask?: boolean }> }) => f.traces,
+        );
+        const exceptions = body.collectionFrames.flatMap(
+          (f: { stackTraces: Array<{ traceId: string; stackTrace: string }> }) => f.stackTraces,
+        );
+        const task = traces.find((t: { endpoint: string }) => t.endpoint === "async-task-with-error");
+        expect(task).toBeDefined();
+        expect(task.isTask).toBe(true);
+        expect(exceptions).toHaveLength(1);
+        expect(exceptions[0].traceId).toBe(task.id);
+        expect(exceptions[0].stackTrace).toContain("Error: async boom");
+      } finally {
+        process.off("unhandledRejection", onUnhandled);
+      }
     });
 
     it("should not capture when sample rate is 0", () => {

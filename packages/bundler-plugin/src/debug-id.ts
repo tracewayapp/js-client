@@ -102,6 +102,29 @@ export function addDebugIdComment(code: string, debugId: string): string {
   return code + separator + comment + "\n";
 }
 
+export function extractDebugIdFromMap(mapJson: string): string | undefined {
+  try {
+    const parsed = JSON.parse(mapJson) as Record<string, unknown>;
+    if (typeof parsed.debugId === "string" && isValidDebugId(parsed.debugId)) {
+      return parsed.debugId;
+    }
+  } catch {
+    // Ignore malformed source map JSON.
+  }
+  return undefined;
+}
+
+export function replaceDebugIdInSource(
+  code: string,
+  fromId: string,
+  toId: string,
+): string {
+  if (fromId === toId || !isValidDebugId(fromId)) {
+    return code;
+  }
+  return code.replace(new RegExp(fromId, "gi"), toId);
+}
+
 export function addDebugIdToMap(mapJson: string, debugId: string): string {
   const parsed = JSON.parse(mapJson) as Record<string, unknown>;
   if (typeof parsed.debugId === "string" && isValidDebugId(parsed.debugId)) {

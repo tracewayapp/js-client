@@ -272,8 +272,8 @@ export class OpampHttpClient {
     }
     if (this.stopped) return;
     this.backoffMs = 0;
-    this.options.onConnected?.();
     this.handle(message);
+    if (!this.stopped) this.options.onConnected?.();
   }
 
   private handle(message: ServerToAgent): void {

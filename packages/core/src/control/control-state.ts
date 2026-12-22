@@ -156,6 +156,12 @@ export class ControlState {
     return base;
   }
 
+  hasReplayOverride(): boolean {
+    return (
+      this.effective.enabled && this.activeOverrides().some((o) => o.replay)
+    );
+  }
+
   /** The aggregates setting, or null when metrics are off (kill switch, `init()` ceiling, plan limit or a rule). */
   metrics(): MetricsSettings | null {
     const metrics = this.effective.metrics;

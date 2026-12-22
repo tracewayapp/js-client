@@ -297,4 +297,154 @@ describe("remote config over OpAMP", () => {
     expect(await exported("before_zero_lookback")).toHaveLength(0);
     expect(client.control.modeFor("custom")).toBe("buffer");
   });
+
+  it("streams replay for on-demand captures and startReplay triggers even when replay.sessionSampleRate is 0", async () => {
+    serverDocument = {
+      schemaVersion: 1,
+      replay: { mode: "buffer", sessionSampleRate: 0 },
+    };
+    start(true);
+    await vi.waitFor(() =>
+      expect(client.control.remoteOverlay()).not.toBeNull(),
+    );
+    expect((client as any).replay.currentMode()).toBe("buffer");
+
+    // Dashboard capture with replay: true overrides sessionSampleRate: 0.
+    serverDocument = {
+      schemaVersion: 1,
+      replay: { mode: "buffer", sessionSampleRate: 0 },
+      captures: [
+        {
+          id: "cap-replay",
+          until: new Date(Date.now() + 60_000).toISOString(),
+          lookbackSeconds: 0,
+          signals: ["*"],
+          replay: true,
+        },
+      ],
+    };
+    await client.refreshConfig();
+    expect(client.control.hasReplayOverride()).toBe(true);
+    expect((client as any).replay.currentMode()).toBe("stream");
+
+    // Removing the capture drops back to buffer.
+    serverDocument = {
+      schemaVersion: 1,
+      replay: { mode: "buffer", sessionSampleRate: 0 },
+      captures: [],
+    };
+    await client.refreshConfig();
+    expect(client.control.hasReplayOverride()).toBe(false);
+    expect((client as any).replay.currentMode()).toBe("buffer");
+
+    // Trigger startReplay action also overrides sessionSampleRate: 0.
+    client.runAction({ type: "startReplay", durationSeconds: 60 });
+    expect(client.control.hasReplayOverride()).toBe(true);
+    expect((client as any).replay.currentMode()).toBe("stream");
+  });
+
+  it("does not confirm cached captures when the initial OpAMP poll fails, and ignores cancelled ones once the server answers", async () => {
+    const cachedDoc = {
+      schemaVersion: 1,
+      captures: [
+        {
+          id: "cap-stale",
+          until: new Date(Date.now() + 3_600_000).toISOString(),
+          lookbackSeconds: 600,
+          signals: ["*"],
+        },
+      ],
+    };
+    localStorage.setItem(
+      "traceway:config:tok",
+      JSON.stringify({
+        hash: Array.from(hashOf(cachedDoc), (b) =>
+          b.toString(16).padStart(2, "0"),
+        ).join(""),
+        body: JSON.stringify(cachedDoc),
+      }),
+    );
+
+    let failFirst = true;
+    serverDocument = { schemaVersion: 1, captures: [] };
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      if (String(url).endsWith("/api/otel/v1/opamp")) {
+        if (failFirst) {
+          failFirst = false;
+          return new Response(null, { status: 503 });
+        }
+        opampBodies.push(
+          new TextDecoder("latin1").decode(init!.body as Uint8Array),
+        );
+        return new Response(
+          encodeServerToAgent({
+            flags: 0,
+            capabilities: 3,
+            heartbeatIntervalSeconds: 300,
+            remoteConfig: {
+              configMap: {
+                traceway: {
+                  body: new TextEncoder().encode(JSON.stringify(serverDocument)),
+                  contentType: "application/json",
+                },
+              },
+              configHash: hashOf(serverDocument),
+            },
+          }) as BodyInit,
+        );
+      }
+      return new Response(null, { status: 200 });
+    });
+
+    start();
+    // Wait for initial 503 poll to settle.
+    await new Promise((r) => setTimeout(r, 20));
+    expect(await exported("traceway.capture.started")).toHaveLength(0);
+
+    // Server comes back and cancels cap-stale: it must never start.
+    await (client as any).opamp.poll();
+    // Trigger poll manually by clearing backoff timer through a fresh client poll? Force via stop/start.
+    (client as any).opamp.stop();
+    (client as any).opamp.start();
+    await vi.waitFor(() => expect(opampBodies.length).toBeGreaterThan(0));
+    expect(await exported("traceway.capture.started")).toHaveLength(0);
+    expect(client.control.settings().captures).toEqual([]);
+  });
+
+  it("clears stale cached captures when the server rejects the token with 401", async () => {
+    const cachedDoc = {
+      schemaVersion: 1,
+      captures: [
+        {
+          id: "cap-stale-401",
+          until: new Date(Date.now() + 3_600_000).toISOString(),
+          lookbackSeconds: 600,
+          signals: ["*"],
+        },
+      ],
+    };
+    localStorage.setItem(
+      "traceway:config:tok",
+      JSON.stringify({
+        hash: Array.from(hashOf(cachedDoc), (b) =>
+          b.toString(16).padStart(2, "0"),
+        ).join(""),
+        body: JSON.stringify(cachedDoc),
+      }),
+    );
+
+    vi.stubGlobal("fetch", async (url: string) => {
+      if (String(url).endsWith("/api/otel/v1/opamp")) {
+        return new Response(null, { status: 401 });
+      }
+      return new Response(null, { status: 200 });
+    });
+
+    start();
+    await vi.waitFor(() =>
+      expect(client.control.settings().captures).toEqual([]),
+    );
+    expect(client.control.modeFor("custom")).toBe("buffer");
+    expect(await exported("traceway.capture.started")).toHaveLength(0);
+  });
 });

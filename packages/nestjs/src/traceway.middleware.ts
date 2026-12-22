@@ -6,6 +6,7 @@ import {
   setTraceResponseInfo,
   captureCurrentTrace,
   hasTraceContext,
+  traceContextStorage,
 } from "@tracewayapp/backend";
 import { TRACEWAY_MODULE_OPTIONS } from "./traceway.constants.js";
 import type { TracewayModuleOptions } from "./traceway.interfaces.js";
@@ -18,7 +19,7 @@ export class TracewayMiddleware implements NestMiddleware {
   ) {}
 
   use(req: Request, res: Response, next: NextFunction): void {
-    const routePath = req.route?.path || req.path;
+    const routePath = this.getRoutePath(req);
 
     if (this.options.ignoredRoutes?.includes(routePath) || hasTraceContext()) {
       return next();
@@ -32,19 +33,34 @@ export class TracewayMiddleware implements NestMiddleware {
     }
 
     withTraceContext({ endpoint: "", clientIP, distributedTraceId }, () => {
+      const ctx = getTraceContext();
       res.on("finish", () => {
-        const routePath = req.route?.path || req.path;
-        const ctx = getTraceContext();
-        if (ctx) {
-          ctx.endpoint = `${req.method} ${routePath}`;
-        }
+        const finishedRoutePath = this.getRoutePath(req);
         const bodySize = parseInt(res.get("content-length") || "0", 10);
-        setTraceResponseInfo(res.statusCode, bodySize);
-        captureCurrentTrace();
+        const finish = () => {
+          if (ctx) {
+            ctx.endpoint = `${req.method} ${finishedRoutePath}`;
+          }
+          setTraceResponseInfo(res.statusCode, bodySize);
+          captureCurrentTrace();
+        };
+        if (ctx && !getTraceContext()) {
+          traceContextStorage.run(ctx, finish);
+        } else {
+          finish();
+        }
       });
 
       next();
     });
+  }
+
+  private getRoutePath(req: Request): string {
+    const baseUrl = req.baseUrl || "";
+    if (req.route?.path) {
+      return `${baseUrl}${req.route.path}`;
+    }
+    return `${baseUrl}${req.path}`;
   }
 
   private getClientIP(req: Request): string {

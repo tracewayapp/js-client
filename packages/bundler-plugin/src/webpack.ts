@@ -1,10 +1,12 @@
 import {
   addDebugIdComment,
   addDebugIdToMap,
+  extractDebugIdFromMap,
   extractDebugIdFromSource,
   getDebugIdSnippet,
   getInjectionOffset,
   hasDebugIdComment,
+  replaceDebugIdInSource,
   stringToDebugId,
 } from "./debug-id";
 
@@ -14,7 +16,7 @@ const JS_FILE_RE = /\.(js|mjs|cjs)$/;
 interface AssetLike {
   name: string;
   source: { source(): string | Buffer };
-  info?: { related?: { sourceMap?: string } };
+  info?: { related?: { sourceMap?: string | string[] } };
 }
 
 interface CompilationLike {
@@ -63,6 +65,27 @@ function assetCode(asset: AssetLike): string {
   return asset.source.source().toString();
 }
 
+function relatedSourceMaps(asset: AssetLike): string[] {
+  const related = asset.info?.related?.sourceMap;
+  if (Array.isArray(related)) {
+    return related.length > 0 ? related : [asset.name + ".map"];
+  }
+  return [related ?? asset.name + ".map"];
+}
+
+function existingMapDebugId(
+  compilation: CompilationLike,
+  mapNames: string[],
+): string | undefined {
+  for (const mapName of mapNames) {
+    const mapAsset = compilation.getAsset(mapName);
+    if (!mapAsset) continue;
+    const id = extractDebugIdFromMap(assetCode(mapAsset));
+    if (id) return id;
+  }
+  return undefined;
+}
+
 export class TracewayDebugIdsWebpackPlugin {
   apply(compiler: CompilerLike): void {
     const { Compilation, sources } = compiler.webpack;
@@ -79,7 +102,10 @@ export class TracewayDebugIdsWebpackPlugin {
             if (code.includes("_tracewayDebugIdIdentifier")) {
               continue;
             }
-            const debugId = stringToDebugId(code);
+            const debugId =
+              extractDebugIdFromSource(code) ??
+              existingMapDebugId(compilation, relatedSourceMaps(asset)) ??
+              stringToDebugId(code);
             const replaced = new sources.ReplaceSource(asset.source, asset.name);
             replaced.insert(getInjectionOffset(code), getDebugIdSnippet(debugId));
             compilation.updateAsset(asset.name, replaced);
@@ -97,27 +123,38 @@ export class TracewayDebugIdsWebpackPlugin {
             if (!isInjectableJsAsset(asset.name)) {
               continue;
             }
-            const code = assetCode(asset);
-            const debugId = extractDebugIdFromSource(code);
+            let code = assetCode(asset);
+            let debugId = extractDebugIdFromSource(code);
             if (!debugId) {
               continue;
             }
 
-            if (!hasDebugIdComment(code)) {
-              compilation.updateAsset(
-                asset.name,
-                new sources.RawSource(addDebugIdComment(code, debugId)),
-              );
+            const mapNames = relatedSourceMaps(asset);
+            const mapDebugId = existingMapDebugId(compilation, mapNames);
+            let codeChanged = false;
+            if (mapDebugId && mapDebugId !== debugId) {
+              code = replaceDebugIdInSource(code, debugId, mapDebugId);
+              debugId = mapDebugId;
+              codeChanged = true;
             }
 
-            const mapName =
-              asset.info?.related?.sourceMap ?? asset.name + ".map";
-            const mapAsset = compilation.getAsset(mapName);
-            if (mapAsset) {
-              const mapJson = assetCode(mapAsset);
-              const patched = addDebugIdToMap(mapJson, debugId);
-              if (patched !== mapJson) {
-                compilation.updateAsset(mapName, new sources.RawSource(patched));
+            if (!hasDebugIdComment(code)) {
+              code = addDebugIdComment(code, debugId);
+              codeChanged = true;
+            }
+
+            if (codeChanged) {
+              compilation.updateAsset(asset.name, new sources.RawSource(code));
+            }
+
+            for (const mapName of mapNames) {
+              const mapAsset = compilation.getAsset(mapName);
+              if (mapAsset) {
+                const mapJson = assetCode(mapAsset);
+                const patched = addDebugIdToMap(mapJson, debugId);
+                if (patched !== mapJson) {
+                  compilation.updateAsset(mapName, new sources.RawSource(patched));
+                }
               }
             }
           }

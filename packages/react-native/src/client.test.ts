@@ -773,3 +773,188 @@ describe("selectorMatches", () => {
     expect(selectorMatches(tapped, "")).toBe(false);
   });
 });
+
+describe("regression tests for client edge cases", () => {
+  it("setRoute works before the first recordNavigation and updates native replay screen", async () => {
+    const { native } = installFakeNative();
+    const sdk = start();
+    await settle();
+    sdk.setRoute("/orders/:id");
+    sdk.captureException(new Error("early route error"));
+    const [exc] = named(await exported(), "exception");
+    expect(exc!.attributes["app.screen.name"]).toBe("/orders/:id");
+    expect(exc!.attributes["app.screen.route"]).toBe("/orders/:id");
+    expect(Number(exc!.attributes["app.screen.duration_ms"])).toBeLessThan(60_000);
+    expect(native.replaySetScreen).toHaveBeenCalledWith("/orders/:id");
+  });
+
+  it("skips no-op setAttribute and setAttributes calls without emitting session.update", async () => {
+    installFakeNative();
+    const sdk = start({ recordAllSessions: true });
+    const refreshSpy = vi.spyOn(sdk as any, "refreshSession");
+    sdk.setAttribute("user.id", "u-1");
+    sdk.setAttribute("user.id", "u-1");
+    sdk.setAttributes({ "user.id": "u-1" });
+    sdk.setAttributes({ "user.id": "u-1", plan: "pro" });
+    sdk.setAttributes({ plan: "pro" });
+
+    // Only 2 actual changes: setting user.id="u-1", and adding plan="pro".
+    expect(refreshSpy).toHaveBeenCalledTimes(2);
+    const updates = named(await exported(), "traceway.session.update");
+    expect(updates).toHaveLength(2);
+  });
+
+  it("enforces the 56 KiB UTF-8 byte cap on global attributes in OpAMP describe()", () => {
+    installFakeNative();
+    const sdk = start();
+    for (let i = 0; i < 64; i++) {
+      sdk.setAttribute(`feature.flag.${i}`, "a".repeat(1024));
+    }
+    const described = (sdk as any).describe() as {
+      nonIdentifying: Record<string, string | number | boolean>;
+    };
+    let attrBytes = 0;
+    for (const [k, v] of Object.entries(described.nonIdentifying)) {
+      if (k.startsWith("feature.flag.")) {
+        attrBytes += new TextEncoder().encode(k + String(v)).byteLength;
+      }
+    }
+    expect(attrBytes).toBeLessThanOrEqual(56 * 1024);
+    expect(described.nonIdentifying["feature.flag.0"]).toBeDefined();
+    expect(described.nonIdentifying["feature.flag.63"]).toBeUndefined();
+  });
+
+  it("uninstalls the Hermes rejection tracker on shutdown", async () => {
+    let tracker: { onUnhandled(id: number, rejection: unknown): void } | undefined;
+    (globalThis as { HermesInternal?: unknown }).HermesInternal = {
+      enablePromiseRejectionTracker: (options: typeof tracker) => (tracker = options),
+    };
+    try {
+      installFakeNative();
+      const sdk = start();
+      tracker!.onUnhandled(1, new Error("while active"));
+      expect(named(await exported(), "exception")).toHaveLength(1);
+
+      await sdk.shutdown();
+      const spy = vi.spyOn(sdk, "captureException");
+      tracker!.onUnhandled(2, new Error("after shutdown"));
+      expect(spy).not.toHaveBeenCalled();
+    } finally {
+      delete (globalThis as { HermesInternal?: unknown }).HermesInternal;
+    }
+  });
+
+  it("flushes metricsSender when the app returns to active state", () => {
+    installFakeNative();
+    const sdk = start();
+    const metricsFlush = vi.spyOn((sdk as any).metricsSender, "flush");
+    AppState.emit("active");
+    expect(metricsFlush).toHaveBeenCalledOnce();
+  });
+
+  it("streams replay for captures and startReplay triggers even when replay.sessionSampleRate is 0", async () => {
+    const { native } = installFakeNative();
+    const sdk = start();
+    await settle();
+    sdk.control.applyRemote({
+      replay: { mode: "buffer", sessionSampleRate: 0 },
+    });
+    expect(native.replayApply).toHaveBeenLastCalledWith(
+      expect.objectContaining({ mode: "buffer", sessionSampled: false }),
+    );
+
+    sdk.control.applyRemote({
+      replay: { mode: "buffer", sessionSampleRate: 0 },
+      captures: [
+        {
+          id: "rn-cap",
+          until: new Date(Date.now() + 60_000).toISOString(),
+          lookbackSeconds: 0,
+          signals: ["*"],
+          replay: true,
+        },
+      ],
+    });
+    expect(sdk.control.hasReplayOverride()).toBe(true);
+    expect(native.replayApply).toHaveBeenLastCalledWith(
+      expect.objectContaining({ mode: "stream", sessionSampled: true }),
+    );
+
+    sdk.control.applyRemote({
+      replay: { mode: "buffer", sessionSampleRate: 0 },
+      captures: [],
+    });
+    expect(native.replayApply).toHaveBeenLastCalledWith(
+      expect.objectContaining({ mode: "buffer", sessionSampled: false }),
+    );
+
+    sdk.runAction({ type: "startReplay", durationSeconds: 60 });
+    expect(native.replayApply).toHaveBeenLastCalledWith(
+      expect.objectContaining({ mode: "stream", sessionSampled: true }),
+    );
+  });
+
+  it("does not confirm cached captures on failed initial OpAMP poll and clears them on 401", async () => {
+    const cachedDoc = {
+      schemaVersion: 1,
+      captures: [
+        {
+          id: "rn-stale",
+          until: new Date(Date.now() + 3_600_000).toISOString(),
+          lookbackSeconds: 600,
+          signals: ["*"],
+        },
+      ],
+    };
+
+    // Case 1: initial 503 failure does not confirm cached captures.
+    {
+      const { storage } = installFakeNative();
+      storage.set(
+        `traceway:config:${TOKEN}`,
+        JSON.stringify({ hash: "0102", body: JSON.stringify(cachedDoc) }),
+      );
+      FakeXhr.instances = [];
+      class FailingXhr extends FakeXhr {
+        override send(body?: unknown) {
+          super.send(body);
+          this.status = 503;
+          this.response = new ArrayBuffer(0);
+          queueMicrotask(() => this.onload?.());
+        }
+      }
+      vi.stubGlobal("XMLHttpRequest", FailingXhr);
+      const sdk = start({ remoteConfig: true });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(named(await exported(), "traceway.capture.started")).toHaveLength(0);
+      await sdk.shutdown();
+    }
+
+    // Case 2: 401 clears stale cached captures so they stop streaming.
+    {
+      logs = new InMemoryLogRecordExporter();
+      spans = new InMemorySpanExporter();
+      const { storage } = installFakeNative();
+      storage.set(
+        `traceway:config:${TOKEN}`,
+        JSON.stringify({ hash: "0102", body: JSON.stringify(cachedDoc) }),
+      );
+      FakeXhr.instances = [];
+      class UnauthorizedXhr extends FakeXhr {
+        override send(body?: unknown) {
+          super.send(body);
+          this.status = 401;
+          this.response = new ArrayBuffer(0);
+          queueMicrotask(() => this.onload?.());
+        }
+      }
+      vi.stubGlobal("XMLHttpRequest", UnauthorizedXhr);
+      const sdk = start({ remoteConfig: true });
+      await vi.waitFor(() =>
+        expect(sdk.control.settings().captures).toEqual([]),
+      );
+      expect(sdk.control.modeFor("custom")).toBe("buffer");
+      expect(named(await exported(), "traceway.capture.started")).toHaveLength(0);
+    }
+  });
+});

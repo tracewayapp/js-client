@@ -85,15 +85,17 @@ export function installErrorHandler(hooks: ErrorHooks): () => void {
  */
 export function installRejectionTracker(
   onUnhandled: (reason: unknown) => void,
-): void {
+): () => void {
   const hermes = (globalThis as { HermesInternal?: HermesRejectionTracker })
     .HermesInternal;
-  if (typeof hermes?.enablePromiseRejectionTracker !== "function") return;
+  if (typeof hermes?.enablePromiseRejectionTracker !== "function")
+    return () => {};
+  let active = true;
   guarded("rejections", () =>
     hermes.enablePromiseRejectionTracker!({
       allRejections: true,
       onUnhandled: (id, rejection) => {
-        guarded("rejections", () => onUnhandled(rejection));
+        if (active) guarded("rejections", () => onUnhandled(rejection));
         if ((globalThis as { __DEV__?: boolean }).__DEV__ === true) {
           const text =
             rejection instanceof Error
@@ -107,4 +109,7 @@ export function installRejectionTracker(
       onHandled: () => undefined,
     }),
   );
+  return () => {
+    active = false;
+  };
 }

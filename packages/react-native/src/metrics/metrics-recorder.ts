@@ -80,7 +80,7 @@ export class MetricsRecorder {
   private batchRate = 0;
   private countedSession: string | null = null;
   private userDay: { day: number; seen: string[] } | null = null;
-  private uploads: Promise<unknown> = Promise.resolve();
+  private readonly uploads = new Set<Promise<void>>();
 
   constructor(private readonly deps: MetricsRecorderDeps) {
     this.now = deps.now ?? Date.now;
@@ -163,19 +163,20 @@ export class MetricsRecorder {
 
   /** A traced request ended. */
   onRequest(span: ReadableSpan): void {
-    if (!this.active()) return;
     const address = span.attributes["server.address"];
     if (typeof address !== "string" || !address) return;
+    const status = span.attributes["http.response.status_code"];
+    const failed =
+      span.attributes["error.type"] !== undefined &&
+      !(typeof status === "number" && status > 0 && status < 500);
+    if (failed) guarded("metrics", () => this.user("failed_request"));
+    if (!this.active()) return;
     let host = address.toLowerCase().slice(0, MAX_DIMENSION_LENGTH);
     if (!this.hosts.has(host)) {
       if (this.hosts.size >= MAX_HOSTS) host = OVERFLOW_VALUE;
       else this.hosts.add(host);
     }
     const dims = { host };
-    const status = span.attributes["http.response.status_code"];
-    const failed =
-      span.attributes["error.type"] !== undefined &&
-      !(typeof status === "number" && status > 0 && status < 500);
     this.aggregator.observe(
       "app.request.duration",
       hrTimeToMs(span.duration),
@@ -183,7 +184,6 @@ export class MetricsRecorder {
       "ms",
     );
     this.aggregator.ratio("app.request.failed", failed ? 1 : 0, 1, dims);
-    if (failed) guarded("metrics", () => this.user("failed_request"));
     const bytes = span.attributes["http.response.body.size"];
     if (typeof bytes === "number" && bytes >= 0)
       this.aggregator.observe("app.request.bytes", bytes, dims, "By");
@@ -238,11 +238,8 @@ export class MetricsRecorder {
   }
 
   /** Settles when the uploads started so far have an answer. */
-  settled(): Promise<void> {
-    return this.uploads.then(
-      () => undefined,
-      () => undefined,
-    );
+  async settled(): Promise<void> {
+    await Promise.all([...this.uploads]);
   }
 
   private active(session?: string): boolean {
@@ -341,8 +338,12 @@ export class MetricsRecorder {
     };
     const sent = Promise.resolve()
       .then(() => this.deps.send(body, again))
-      .catch(() => undefined);
-    this.uploads = Promise.all([this.uploads, sent]);
+      .then(
+        () => undefined,
+        () => undefined,
+      );
+    this.uploads.add(sent);
+    void sent.finally(() => this.uploads.delete(sent));
   }
 }
 

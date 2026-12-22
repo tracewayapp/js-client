@@ -59,6 +59,30 @@ describe("TracewayProvider", () => {
     );
   });
 
+  it("preserves options.token when the top-level token prop is omitted", () => {
+    render(
+      <TracewayProvider options={{ token: "opt-token", baseUrl: "https://opt.example.com" }}>
+        <span />
+      </TracewayProvider>,
+    );
+    expect(sdk.init).toHaveBeenCalledWith({
+      token: "opt-token",
+      baseUrl: "https://opt.example.com",
+    });
+  });
+
+  it("lets top-level token override options.token", () => {
+    render(
+      <TracewayProvider token="prop-token" options={{ token: "opt-token" }}>
+        <span />
+      </TracewayProvider>,
+    );
+    expect(sdk.init).toHaveBeenCalledWith({
+      token: "prop-token",
+      baseUrl: undefined,
+    });
+  });
+
   it("reports what a child throws while rendering and throws it on", () => {
     const error = new Error("render failed");
     function Broken(): React.ReactElement {

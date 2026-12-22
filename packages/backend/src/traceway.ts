@@ -41,10 +41,10 @@ export function init(
     throw new Error("Traceway: already initialized. Call shutdown() first.");
   }
 
-  const { token, apiUrl } = parseConnectionString(connectionString);
+  const { token, baseUrl } = parseConnectionString(connectionString);
 
   store = new CollectionFrameStore({
-    apiUrl,
+    apiUrl: `${baseUrl}/api/report`,
     token,
     debug: options.debug ?? false,
     maxCollectionFrames: options.maxCollectionFrames ?? 12,
@@ -293,25 +293,28 @@ export function shouldSample(isError: boolean): boolean {
   return Math.random() < rate;
 }
 
-export function measureTask(
+export function measureTask<T>(title: string, fn: () => Promise<T>): Promise<T>;
+export function measureTask<T>(title: string, fn: () => T): T;
+export function measureTask<T>(
   title: string,
-  fn: () => void | Promise<void>,
-): void {
+  fn: () => T | Promise<T>,
+): T | Promise<T> {
   const traceId = generateUUID();
   const start = Date.now();
   const startDate = new Date(start);
 
   try {
     const result = fn();
-    if (result && typeof (result as Promise<void>).then === "function") {
-      (result as Promise<void>)
-        .then(() => {
+    if (result && typeof (result as PromiseLike<T>).then === "function") {
+      return (result as Promise<T>).then(
+        (value) => {
           const durationMs = Date.now() - start;
           if (shouldSample(false)) {
             captureTask(traceId, title, durationMs, startDate);
           }
-        })
-        .catch((err: unknown) => {
+          return value;
+        },
+        (err: unknown) => {
           const durationMs = Date.now() - start;
           if (shouldSample(true)) {
             captureTask(traceId, title, durationMs, startDate);
@@ -320,12 +323,14 @@ export function measureTask(
             }
           }
           throw err;
-        });
+        },
+      );
     } else {
       const durationMs = Date.now() - start;
       if (shouldSample(false)) {
         captureTask(traceId, title, durationMs, startDate);
       }
+      return result;
     }
   } catch (err) {
     const durationMs = Date.now() - start;
