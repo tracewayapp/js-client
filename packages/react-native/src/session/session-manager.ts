@@ -1,19 +1,24 @@
 import { generateUUID, guarded } from "@tracewayapp/core";
 import type { KeyValueStore } from "../storage.js";
+import { utf8Length } from "../utf8.js";
 
 export const DEFAULT_SESSION_TIMEOUT_MS = 15 * 60 * 1000;
 export const DEFAULT_MAX_DURATION_MS = 60 * 60 * 1000;
 const CHECK_INTERVAL_MS = 30_000;
 const PERSIST_INTERVAL_MS = 5_000;
+const MAX_NATIVE_VALUE_BYTES = 1024 * 1024;
 
 export interface SessionInfo {
   id: string;
   startedAtMs: number;
+  /** Null means reporting was off. An older installation may have saved no snapshot. */
+  reportedAttributes?: Record<string, string> | null;
 }
 
 export interface SessionManagerOptions {
   store: KeyValueStore;
   storeKey: string;
+  reportedAttributes?(): Record<string, string> | null;
   onStart(session: SessionInfo, resumed: boolean): void;
   /** `earlierRun`: a session a previous run of the app left open, ended at its last activity. */
   onEnd(session: SessionInfo, endedAtMs: number, earlierRun: boolean): void;
@@ -24,9 +29,7 @@ export interface SessionManagerOptions {
   now?: () => number;
 }
 
-interface Stored {
-  id: string;
-  startedAtMs: number;
+interface Stored extends SessionInfo {
   lastActivityMs: number;
 }
 
@@ -88,6 +91,13 @@ export class SessionManager {
     return this.session?.id ?? null;
   }
 
+  /** Keep the snapshot current on sign-in or sign-out, even if the app dies before the next tap. */
+  refreshAttributes(): void {
+    if (!this.session || this.session.reportedAttributes === null) return;
+    this.session.reportedAttributes = this.options.reportedAttributes?.();
+    this.persist(true);
+  }
+
   /** The user did something: an expired session is replaced first. */
   markActivity(): void {
     if (!this.started) return;
@@ -130,8 +140,11 @@ export class SessionManager {
   private open(): void {
     const now = this.now();
     const stored = this.read();
+    const attributes = this.options.reportedAttributes?.();
     let resumed = false;
-    if (stored) {
+    // Unreported launches can still correlate other signals. On opt-in,
+    // neither resume nor close a session that never reported its start.
+    if (stored && (attributes === null || stored.reportedAttributes !== null)) {
       if (
         now - stored.lastActivityMs < this.inactivityMs &&
         now - stored.startedAtMs < this.maxDurationMs
@@ -146,7 +159,11 @@ export class SessionManager {
         );
         guarded("session", () =>
           this.options.onEnd(
-            { id: stored.id, startedAtMs: stored.startedAtMs },
+            {
+              id: stored.id,
+              startedAtMs: stored.startedAtMs,
+              reportedAttributes: stored.reportedAttributes,
+            },
             endedAtMs,
             true,
           ),
@@ -154,6 +171,7 @@ export class SessionManager {
       }
     }
     if (!resumed) this.session = { id: generateUUID(), startedAtMs: now };
+    this.session!.reportedAttributes = attributes;
     this.lastActivityMs = now;
     this.persist(true);
     this.options.onStart(this.session!, resumed);
@@ -171,6 +189,14 @@ export class SessionManager {
         !Number.isFinite(stored.lastActivityMs)
       )
         return null;
+      const attrs = stored.reportedAttributes;
+      if (
+        attrs != null &&
+        (typeof attrs !== "object" ||
+          Array.isArray(attrs) ||
+          Object.values(attrs).some((value) => typeof value !== "string"))
+      )
+        delete stored.reportedAttributes;
       return stored as Stored;
     } catch {
       return null;
@@ -182,13 +208,19 @@ export class SessionManager {
     const now = this.now();
     if (!force && now - this.lastPersistMs < PERSIST_INTERVAL_MS) return;
     this.lastPersistMs = now;
-    this.options.store.set(
-      this.options.storeKey,
-      JSON.stringify({
-        id: this.session.id,
-        startedAtMs: this.session.startedAtMs,
-        lastActivityMs: this.lastActivityMs,
-      } satisfies Stored),
-    );
+    const stored: Stored = { ...this.session, lastActivityMs: this.lastActivityMs };
+    let value = JSON.stringify(stored);
+    // iOS removes the entire key on overflow. Only for an oversized snapshot,
+    // keep the small string attributes that fit the OpAMP description limits.
+    // Even if every character needs a six-byte JSON escape, these fit in 1 MiB.
+    if (stored.reportedAttributes && utf8Length(value) > MAX_NATIVE_VALUE_BYTES) {
+      stored.reportedAttributes = Object.fromEntries(
+        Object.entries(stored.reportedAttributes)
+          .filter(([key, text]) => key.length <= 128 && text.length <= 1024)
+          .slice(0, 64),
+      );
+      value = JSON.stringify(stored);
+    }
+    this.options.store.set(this.options.storeKey, value);
   }
 }

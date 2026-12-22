@@ -1,5 +1,5 @@
 import { generateUUID } from "@tracewayapp/core";
-import { collectDefaultAttributes } from "../default-attributes.js";
+import { pageAttributes } from "../default-attributes.js";
 import {
   DEFAULT_INACTIVITY_MS,
   DEFAULT_MAX_DURATION_MS,
@@ -11,7 +11,6 @@ import {
   writeStoredSession,
 } from "../session-store.js";
 
-const ENTRY_ATTRIBUTE_KEYS = ["url", "path", "referrer"] as const;
 const ACTIVITY_EVENTS = [
   "pointerdown",
   "keydown",
@@ -23,10 +22,13 @@ const ACTIVITY_THROTTLE_MS = 1_000;
 export interface SessionInfo {
   id: string;
   startedAtMs: number;
+  /** Entry URL, path and referrer for the whole session, or null when it started unreported. */
+  entry: Record<string, string> | null;
 }
 
 export interface SessionManagerOptions {
   storeKey: string;
+  reportingEnabled?(): boolean;
   onStart(session: SessionInfo, resumed: boolean): void;
   onEnd(session: SessionInfo, endedAtMs: number, unloading: boolean): void;
   /** The page was hidden: the browser may freeze or discard it without a pagehide. */
@@ -36,15 +38,6 @@ export interface SessionManagerOptions {
   maxDurationMs?: number;
 }
 
-function entryAttributes(): Record<string, string> {
-  const defaults = collectDefaultAttributes();
-  const entry: Record<string, string> = {};
-  for (const key of ENTRY_ATTRIBUTE_KEYS) {
-    if (defaults[key] !== undefined) entry[key] = defaults[key]!;
-  }
-  return entry;
-}
-
 /**
  * One session per tab, as in 1.x: it ends after 15 minutes without activity
  * or 60 minutes in total, and the next page of the same tab continues it.
@@ -52,9 +45,7 @@ function entryAttributes(): Record<string, string> {
  */
 export class SessionManager {
   private session: SessionInfo | null = null;
-  private active = false;
   private segmentIndex = 0;
-  private entry: Record<string, string> = {};
   private lifecycle: SessionLifecycle | null = null;
   private lastActivityPersistMs = 0;
   private boundActivity = () => this.markActivity();
@@ -73,11 +64,11 @@ export class SessionManager {
       onUnloading: () => this.end(Date.now(), true),
       onSessionRestart: () => this.restart(),
       onSoftFlush: () => {
-        if (this.active) this.persist(Date.now());
+        this.persist(Date.now());
         this.options.onHidden();
       },
       onResume: () => {
-        if (this.active) this.persist();
+        this.persist();
         this.options.onVisible();
       },
     });
@@ -108,16 +99,11 @@ export class SessionManager {
 
   /** The open session's id; null between an inactivity end and the next activity. */
   currentId(): string | null {
-    return this.active && this.session ? this.session.id : null;
+    return this.session?.id ?? null;
   }
 
   current(): SessionInfo | null {
-    return this.active ? this.session : null;
-  }
-
-  /** url/path/referrer of the page the session started on; they stay pinned for the whole session. */
-  entryAttributes(): Record<string, string> {
-    return { ...this.entry };
+    return this.session;
   }
 
   nextSegmentIndex(): number {
@@ -135,7 +121,7 @@ export class SessionManager {
 
   markActivity(): void {
     const now = Date.now();
-    if (now - this.lastActivityPersistMs < ACTIVITY_THROTTLE_MS && this.active)
+    if (now - this.lastActivityPersistMs < ACTIVITY_THROTTLE_MS && this.session)
       return;
     this.lastActivityPersistMs = now;
     this.lifecycle?.markActivity();
@@ -146,37 +132,39 @@ export class SessionManager {
     const stored = readStoredSession(this.options.storeKey);
     const inactivity = this.options.inactivityMs ?? DEFAULT_INACTIVITY_MS;
     const maxDuration = this.options.maxDurationMs ?? DEFAULT_MAX_DURATION_MS;
+    // Independent signals keep a correlation id even with reporting off.
+    // Opting in starts on this page and cannot publish an earlier entry.
+    const reporting = this.options.reportingEnabled?.() !== false;
     const resumable =
       stored !== null &&
+      (!reporting || stored.entry !== null) &&
       stored.closedAtMs !== undefined &&
       now - stored.lastActivityMs < inactivity &&
       now - stored.startedAtMs < maxDuration;
 
-    let lastActivityMs = now;
-    if (resumable) {
-      this.session = { id: stored.id, startedAtMs: stored.startedAtMs };
-      this.segmentIndex = stored.segmentIndex;
-      this.entry = stored.entry ?? {};
-      lastActivityMs = stored.lastActivityMs;
-    } else {
-      this.session = { id: generateUUID(), startedAtMs: now };
-      this.segmentIndex = 0;
-      this.entry = entryAttributes();
-    }
-    this.active = true;
+    this.session = {
+      id: resumable ? stored.id : generateUUID(),
+      startedAtMs: resumable ? stored.startedAtMs : now,
+      entry: !reporting
+        ? null
+        : resumable && stored.entry
+          ? stored.entry
+          : pageAttributes(stored?.entry !== null),
+    };
+    this.segmentIndex = resumable ? stored.segmentIndex : 0;
     this.persist();
     this.options.onStart(this.session, resumable);
-    return lastActivityMs;
+    return resumable ? stored.lastActivityMs : now;
   }
 
   private end(endedAtMs: number, unloading: boolean): void {
-    if (!this.session || !this.active) return;
+    if (!this.session) return;
     try {
       this.options.onEnd(this.session, endedAtMs, unloading);
     } finally {
       if (unloading) this.persist(Date.now());
       else clearStoredSession(this.options.storeKey);
-      this.active = false;
+      this.session = null;
     }
   }
 
@@ -185,15 +173,13 @@ export class SessionManager {
     this.lifecycle?.continueFrom(this.session!.startedAtMs, lastActivityMs);
   }
 
-  private persist(closedAtMs?: number, force = false): void {
-    if (!this.session || (!this.active && !force)) return;
+  private persist(closedAtMs?: number): void {
+    if (!this.session) return;
     writeStoredSession(this.options.storeKey, {
-      id: this.session.id,
+      ...this.session,
       startedAt: new Date(this.session.startedAtMs).toISOString(),
-      startedAtMs: this.session.startedAtMs,
       lastActivityMs: this.lifecycle?.lastActivity() ?? Date.now(),
       segmentIndex: this.segmentIndex,
-      entry: this.entry,
       closedAtMs,
     });
   }

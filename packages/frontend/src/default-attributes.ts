@@ -31,7 +31,8 @@ export function viewport(): string | undefined {
   return size;
 }
 
-export function collectDefaultAttributes(): Record<string, string> {
+/** A same-tab navigation from an unreported page can put its URL in document.referrer. */
+export function pageAttributes(includeReferrer = true): Record<string, string> {
   if (typeof window === "undefined") return {};
 
   const attrs: Record<string, string> = {};
@@ -44,10 +45,17 @@ export function collectDefaultAttributes(): Record<string, string> {
   }
 
   try {
-    if (document.referrer) attrs.referrer = document.referrer;
+    if (includeReferrer && document.referrer) attrs.referrer = document.referrer;
   } catch {
     // ignore
   }
+
+  return attrs;
+}
+
+export function collectDefaultAttributes(entry = pageAttributes()): Record<string, string> {
+  const attrs = { ...entry };
+  if (typeof window === "undefined") return attrs;
 
   try {
     if (navigator.userAgent) attrs.userAgent = navigator.userAgent;

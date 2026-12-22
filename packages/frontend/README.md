@@ -442,6 +442,8 @@ clearAttributes();
 
 Layering order on each event: `auto-collected defaults < global scope < per-call attributes`. Per-call attributes from `captureException(err, { … })` still win over global keys on collision.
 
+With `sessions: false`, the SDK keeps an ID for other signals but saves no entry URL for this session. Enabling reporting on a later page starts a new session there. That session omits the previous page's referrer. A session opened with reporting off stays unreported if a remote rule enables reporting partway through it. Replay and error reports have their own settings.
+
 When sessions are enabled and the global scope changes mid-session, the SDK pushes a refresh upsert so the in-flight session row picks up the new attributes immediately rather than waiting for close: one session record per change, and a remote config poll two seconds after a burst of changes. Setting an attribute to the value it already has changes nothing and sends nothing, so `setAttribute` is safe in code that runs on every render. A value that is different on every call (a counter, a timestamp) sends a record every time: keep those out of the global scope.
 
 The auto-collected defaults are: `url`, `path`, `referrer`, `userAgent`, `language`, `platform`, `viewport`, `screen`, `timezone`. The backend additionally stamps `client.ip` from the request. Exceptions, messages, log lines and actions also carry the screen keys, see [Screens and navigation](#screens-and-navigation).

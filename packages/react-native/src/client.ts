@@ -443,6 +443,14 @@ export class TracewayReactNativeClient {
     this.sessions = new SessionManager({
       store: this.store,
       storeKey: `traceway:session:${token}`,
+      reportedAttributes: () =>
+        this.control.settings().sessions.enabled
+          ? Object.fromEntries(
+              Object.entries(this.globalAttributes).filter(
+                ([, value]) => typeof value === "string",
+              ),
+            )
+          : null,
       inactivityMs: options.sessionTimeoutMs,
       foreground: () => appState() === "active",
       onStart: (session, resumed) => this.onSessionStart(session, resumed),
@@ -1681,9 +1689,13 @@ export class TracewayReactNativeClient {
     timestampMs?: number,
     live = true,
   ): void {
-    if (!this.control.settings().sessions.enabled) return;
+    if (
+      session.reportedAttributes === null ||
+      !this.control.settings().sessions.enabled
+    )
+      return;
     const attributes: Record<string, string | number> = {
-      ...this.globalAttributes,
+      ...(live ? this.globalAttributes : session.reportedAttributes),
       [ATTR_SESSION_ID]: session.id,
       [ATTR_SESSION_STARTED_AT]: session.startedAtMs,
     };
@@ -1704,6 +1716,7 @@ export class TracewayReactNativeClient {
   }
 
   private refreshSession(): void {
+    this.sessions.refreshAttributes();
     const session = this.sessions.current();
     if (session) this.emitSessionEvent(EVENT_SESSION_UPDATE, session);
     this.describeChanged();

@@ -674,6 +674,7 @@ export class TracewayFrontendClient {
     );
     this.sessions = new SessionManager({
       storeKey: `traceway:session:${token}`,
+      reportingEnabled: () => this.control.settings().sessions.enabled,
       onStart: (session, resumed) => this.onSessionStart(session, resumed),
       onEnd: (session, endedAtMs, unloading) =>
         this.onSessionEnd(session, endedAtMs, unloading),
@@ -2293,14 +2294,13 @@ export class TracewayFrontendClient {
     session: SessionInfo,
     timestampMs?: number,
   ): void {
-    if (!this.control.settings().sessions.enabled) return;
+    if (!session.entry || !this.control.settings().sessions.enabled) return;
     this.logger?.emit({
       eventName,
       severityNumber: SeverityNumber.INFO,
       timestamp: timestampMs,
       attributes: {
-        ...collectDefaultAttributes(),
-        ...this.sessions.entryAttributes(),
+        ...collectDefaultAttributes(session.entry),
         ...this.globalAttributes,
         [ATTR_SESSION_ID]: session.id,
         [ATTR_SESSION_STARTED_AT]: session.startedAtMs,

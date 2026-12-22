@@ -305,6 +305,10 @@ clearAttributes(); // on logout
 
 They are on every session and issue from then on, an open session is updated at once, and **Data Collection** rules can target them. `<TracewayAttributes attributes={{ ... }} />` and `useTracewayAttributes({ ... })` bind a map to a component: keys are set while it is mounted and removed when it unmounts.
 
+With session reporting enabled, the SDK saves the current session’s string attributes in the native module’s app storage. If the process dies and the session expires, the next launch uses that snapshot to close it. If the record would exceed the iOS bridge’s 1 MiB limit, the recovery snapshot keeps up to 64 string attributes with keys up to 128 and values up to 1,024 UTF-16 code units. Keep secrets out of attributes and clear them on logout. The saved session is replaced on a new launch or cleared at expiry.
+
+With `sessions: false`, the SDK keeps a correlation ID for independent signals but saves no session attributes. Turning reporting back on at a later launch starts a new session. A session opened with reporting off stays unreported if a remote rule enables reporting partway through it. Replay and error reports have their own settings.
+
 The device and the app are described by the resource of every record, with the keys of the native SDKs: `os.name`, `os.version`, `device.model.identifier`, `device.manufacturer`, `screen.resolution`, `screen.density`, `service.version` and more. Without the native module only what React Native itself knows is there (`os.name`, `os.version`, the screen).
 
 ## Distributed tracing

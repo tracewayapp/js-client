@@ -313,6 +313,70 @@ describe("TracewayFrontendClient", () => {
     expect(events(records, "traceway.trigger.fired")).toHaveLength(1);
   });
 
+  it("starts on the page that opts in, then continues on the next page", async () => {
+    const original = location.href;
+    try {
+      history.replaceState(null, "", "/unreported");
+      const first = start({ sessions: false });
+      const id = first.currentSessionId();
+      expect(id).toBeTruthy();
+      await first.shutdown();
+
+      history.replaceState(null, "", "/allowed");
+      const next = start();
+      const session = next.currentSessionId();
+      expect(session).not.toBe(id);
+      const [opened] = events(await exported(), "session.start");
+      expect(opened!.attributes.path).toBe("/allowed");
+      await next.shutdown();
+
+      history.replaceState(null, "", "/continued");
+      expect(start().currentSessionId()).toBe(session);
+      const [update] = events(await exported(), "traceway.session.update");
+      expect(update!.attributes.path).toBe("/allowed");
+    } finally {
+      history.replaceState(null, "", original);
+    }
+  });
+
+  it("does not recover a disabled page's URL from the browser referrer", async () => {
+    await start({ sessions: false }).shutdown();
+    vi.spyOn(document, "referrer", "get").mockReturnValue("https://example.test/unreported");
+    start();
+    const [opened] = events(await exported(), "session.start");
+    expect(opened!.attributes.referrer).toBeUndefined();
+    await client.shutdown();
+    start();
+    const [update] = events(await exported(), "traceway.session.update");
+    expect(update!.attributes.referrer).toBeUndefined();
+  });
+
+  it("pins a regular entry referrer across full page navigations", async () => {
+    const referrer = vi.spyOn(document, "referrer", "get").mockReturnValue("https://example.test/entry");
+    await start().shutdown();
+    referrer.mockReturnValue("https://example.test/later");
+    start();
+    const [update] = events(await exported(), "traceway.session.update");
+    expect(update!.attributes.referrer).toBe("https://example.test/entry");
+  });
+
+  it("keeps the correlation id across unreported pages without saving the entry URL", async () => {
+    const first = start({ sessions: false });
+    const id = first.currentSessionId();
+    await first.shutdown();
+    const saved = sessionStorage.getItem("traceway:session:tok_123");
+    expect(saved).toBeTruthy();
+    expect(saved).not.toContain(location.href);
+    expect(start({ sessions: false }).currentSessionId()).toBe(id);
+  });
+
+  it("a setting change cannot publish the entry of an unreported session", async () => {
+    start({ collection: { sessions: { enabled: false } } });
+    client.control.applyRemote({ sessions: { enabled: true } });
+    client.setAttribute("plan", "trial");
+    expect(events(await exported(), "traceway.session.update")).toHaveLength(0);
+  });
+
   it("keeps control and replay on Traceway when telemetry uses another base URL", () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue(
       new Response("{}", { status: 200 }),

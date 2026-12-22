@@ -49,6 +49,64 @@ for (const kind of ["OLD", "NEW"]) {
           { headers: { Authorization: `Bearer ${token}` } },
         );
     });
+    test("session reporting begins on the page that enables it", async ({
+      page,
+      request,
+    }) => {
+      await page.route(`${base}/opt-in/**`, (route) =>
+        route.fulfill({
+          contentType: "text/html",
+          body: "<!doctype html><h1>Checkout</h1>",
+        }),
+      );
+      const visit = async (path: string, sessions: boolean) => {
+        const url = `${base}/opt-in/${path}`;
+        if (page.url() === "about:blank") await page.goto(url);
+        else {
+          await Promise.all([
+            page.waitForURL(url),
+            page.evaluate((href) => location.assign(href), url),
+          ]);
+        }
+        await page.addScriptTag({
+          path: "packages/frontend/dist/traceway.iife.global.js",
+        });
+        return page.evaluate(async ({ base, sessions }) => {
+          const sdk = (window as any).Traceway;
+          sdk.init(`browser-test-token@${base}`, {
+            sessions,
+            sessionRecording: false,
+            captureMetrics: false,
+            remoteConfig: false,
+          });
+          const id = sdk.currentSessionId();
+          await sdk.shutdown();
+          return id;
+        }, { base, sessions });
+      };
+      const previous = await visit("private", false);
+      const current = await visit("allowed", true);
+      expect(await page.evaluate(() => document.referrer)).toContain("/opt-in/private");
+      expect(previous).toBeTruthy();
+      expect(current).toBeTruthy();
+      await expect.poll(async () => {
+        const response = await request.post(`${base}/api/sessions?projectId=${projectId}`, {
+          headers: { Authorization: `Bearer ${token}` },
+          data: {
+            fromDate: new Date(Date.now() - 3_600_000).toISOString(),
+            toDate: new Date(Date.now() + 60_000).toISOString(),
+            pagination: { page: 1, pageSize: 100 },
+          },
+        });
+        expect(response.ok()).toBe(true);
+        const { data } = await response.json();
+        const attrs = data.find((row: any) => row.id === current)?.attributes;
+        return [attrs?.path, attrs?.referrer];
+      }, { timeout: 10000 }).toEqual(["/opt-in/allowed", undefined]);
+      expect(current).not.toBe(previous);
+      expect(await visit("continued", true)).toBe(current);
+    });
+
     for (const framework of ["vanilla", "react", "svelte", "vue"]) {
       test(`${framework} persists linked issues, messages, sessions and real replay`, async ({
         page,

@@ -66,6 +66,21 @@ afterEach(async () => {
   delete (globalThis as { __DEV__?: unknown }).__DEV__;
 });
 
+// Keep the native store across a restart, replacing exporters shut down by the first client.
+function restart(options: TracewayReactNativeOptions = {}) {
+  logs = new InMemoryLogRecordExporter();
+  spans = new InMemorySpanExporter();
+  return start(options);
+}
+
+function expireStoredSession(storage: Map<string, string>) {
+  const key = `traceway:session:${TOKEN}`;
+  const saved = JSON.parse(storage.get(key)!);
+  saved.startedAtMs -= 30 * 60_000;
+  saved.lastActivityMs -= 30 * 60_000;
+  storage.set(key, JSON.stringify(saved));
+}
+
 describe("start", () => {
   it("starts a session and describes the app and the device in the resource", async () => {
     installFakeNative();
@@ -110,6 +125,96 @@ describe("start", () => {
     // A session that goes on is updated, not started again.
     expect(named(records, "session.start")).toHaveLength(0);
     expect(named(records, "traceway.session.update").length).toBeGreaterThan(0);
+  });
+
+  it.each([false, true])("never reports a disabled launch on opt-in (expired %s)", async (expired) => {
+    const { storage } = installFakeNative();
+    const first = start({ sessions: false, attributes: { "user.id": "private" } });
+    const previous = first.currentSessionId();
+    expect(previous).toBeTruthy();
+    await first.shutdown();
+    expect(storage.get(`traceway:session:${TOKEN}`)).not.toContain("private");
+    if (expired) expireStoredSession(storage);
+    const next = restart();
+    expect(next.currentSessionId()).not.toBe(previous);
+    const records = await exported();
+    expect(named(records, "session.start")).toHaveLength(1);
+    expect(records.some((r) => r.attributes["session.id"] === previous)).toBe(false);
+  });
+
+  it("keeps an id for independent signals across disabled launches", async () => {
+    installFakeNative();
+    const first = start({ sessions: false });
+    const previous = first.currentSessionId();
+    await first.shutdown();
+    const second = restart({ sessions: false });
+    expect(second.currentSessionId()).toBe(previous);
+    expect(named(await exported(), "session.start")).toHaveLength(0);
+  });
+
+  it("does not borrow attributes for an expired session saved by an older SDK", async () => {
+    const { storage } = installFakeNative();
+    const key = `traceway:session:${TOKEN}`;
+    const id = "01700000-0000-7000-8000-000000000001";
+    const now = Date.now();
+    storage.set(key, JSON.stringify({ id, startedAtMs: now, lastActivityMs: now }));
+    expireStoredSession(storage);
+    start({ attributes: { "user.id": "next" } });
+    const [closed] = named(await exported(), "session.end");
+    expect(closed!.attributes["session.id"]).toBe(id);
+    expect(closed!.attributes["user.id"]).toBeUndefined();
+  });
+
+  it("keeps the session when its attributes would exceed the iOS storage limit", async () => {
+    const { storage } = installFakeNative();
+    // The Swift bridge removes the key if the value exceeds 1 MiB *in bytes*.
+    const first = start({ attributes: { large: "🧪".repeat(270_000), "user.id": "first" } });
+    const id = first.currentSessionId();
+    await first.shutdown();
+    const key = `traceway:session:${TOKEN}`;
+    const saved = storage.get(key)!;
+    expect(new TextEncoder().encode(saved).length).toBeLessThanOrEqual(1024 * 1024);
+    expect(JSON.parse(saved).id).toBe(id);
+    expect(restart().currentSessionId()).toBe(id);
+  });
+
+  it("uses the last reported attributes, never the next account, to end an earlier session", async () => {
+    const { storage } = installFakeNative();
+    const first = start({ attributes: { "user.id": "first" } });
+    const previous = first.currentSessionId();
+    first.setAttribute("plan", "upgraded");
+    await first.shutdown();
+    expireStoredSession(storage);
+    restart({ attributes: { "user.id": "second", newOnly: "yes" } });
+    const records = await exported();
+    const [closed] = named(records, "session.end");
+    expect(closed!.attributes).toMatchObject({
+      "session.id": previous,
+      "user.id": "first",
+      plan: "upgraded",
+    });
+    expect(closed!.attributes.newOnly).toBeUndefined();
+    expect(named(records, "session.start")[0]!.attributes["user.id"]).toBe("second");
+  });
+
+  it("forgets a removed user and never fills it in from the next account", async () => {
+    const { storage } = installFakeNative();
+    const first = start({ attributes: { "user.id": "signed-out" } });
+    first.removeAttribute("user.id");
+    await first.shutdown();
+    expect(storage.get(`traceway:session:${TOKEN}`)).not.toContain("signed-out");
+    expireStoredSession(storage);
+    restart({ attributes: { "user.id": "second" } });
+    const [closed] = named(await exported(), "session.end");
+    expect(closed!.attributes["user.id"]).toBeUndefined();
+  });
+
+  it("does not start reporting partway through an unreported session", async () => {
+    installFakeNative();
+    const first = start({ collection: { sessions: { enabled: false } } });
+    first.control.applyRemote({ sessions: { enabled: true } });
+    first.setAttribute("plan", "trial");
+    expect(named(await exported(), "traceway.session.update")).toHaveLength(0);
   });
 
   it("without a token it throws for init() to report, and installs nothing", () => {

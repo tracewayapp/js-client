@@ -13,8 +13,8 @@ export interface StoredSession {
   startedAtMs: number;
   lastActivityMs: number;
   segmentIndex: number;
-  /** url/path/referrer of the page the session started on. */
-  entry?: Record<string, string>;
+  /** A null entry marks a session opened with reporting off. Older sessions may omit it. */
+  entry?: Record<string, string> | null;
   closedAtMs?: number;
 }
 
