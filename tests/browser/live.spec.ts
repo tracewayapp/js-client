@@ -156,5 +156,236 @@ for (const kind of ["OLD", "NEW"]) {
         expect(errors).toEqual([]);
       });
     }
+
+    if (kind === "NEW") {
+      const fixture = `/vanilla?token=browser-test-token&baseUrl=${encodeURIComponent(base!)}`;
+
+      test("the last replay events reach Traceway when closing with large pictures", async ({ page, request }) => {
+        const options = {
+          sessionRecording: true,
+          replayImages: "always",
+          collection: { replay: { mode: "stream", images: "always", sessionSampleRate: 1 } },
+        };
+        await page.goto(fixture + "&options=" + encodeURIComponent(JSON.stringify(options)));
+        await page.waitForFunction(() => (window as any).ready);
+        await page.evaluate(() => (window as any).sdk.refreshConfig());
+        await page.waitForFunction(() => {
+          const replay = (window as any).sdk.getClient().replay;
+          return replay.currentMode() === "stream" && replay.recorder.isRecording();
+        });
+        const { session, start } = await page.evaluate(async () => {
+          const sdk = (window as any).sdk;
+          const client = sdk.getClient();
+          const session = client.currentSessionId();
+          const start = new Date(client.sessions.current().startedAtMs).toISOString();
+          await sdk.flush();
+          // Two independently textured images make the compressed clip too
+          // large for keepalive, without exceeding the recorder's copy limit.
+          for (let seed of [123, 456]) {
+            const canvas = document.createElement("canvas");
+            canvas.width = canvas.height = 280;
+            const context = canvas.getContext("2d")!;
+            const pixels = context.createImageData(280, 280);
+            for (let i = 0; i < pixels.data.length; i++) {
+              seed ^= seed << 13;
+              seed ^= seed >>> 17;
+              seed ^= seed << 5;
+              pixels.data[i] = i % 4 === 3 ? 255 : seed & 255;
+            }
+            context.putImageData(pixels, 0, 0);
+            const image = new Image(280, 280);
+            image.src = canvas.toDataURL();
+            await image.decode();
+            document.body.append(image);
+            await new Promise(requestAnimationFrame);
+          }
+          // Copies are taken only for full snapshots, including the one taken on resume.
+          // Make the fixture size independent of the test machine’s canvas speed.
+          client.replay.recorder.images.budgetMs = 1000;
+          client.replay.onVisible();
+          document.querySelector("#result")!.textContent = "Reached the last checkout step";
+          return { session, start };
+        });
+        await page.waitForFunction(() => {
+          const recorder = (window as any).sdk.getClient().replay.recorder;
+          return recorder.current.images.unsent() > 65_536 &&
+            JSON.stringify(recorder.peekCurrent()).includes("Reached the last checkout step");
+        });
+        // Closing gives a Worker no guarantee it will get another turn.
+        // Leave the tab alive so we can inspect the real server's answer.
+        await page.evaluate(() => {
+          (window as any).sdk.getClient().recordings.gzipOffThread = () => new Promise(() => {});
+          window.dispatchEvent(new Event("pagehide"));
+        });
+        let saved = "";
+        await expect.poll(async () => {
+          const url = base + "/api/sessions/" + session + "/recording";
+          const reply = await request.get(url, {
+            headers: { Authorization: "Bearer " + token }, params: { projectId, startedAt: start },
+          });
+          if (reply.ok()) saved = JSON.stringify((await reply.json()).events);
+          return saved.includes("Reached the last checkout step");
+        }, { timeout: 10_000 }).toBe(true);
+        expect(saved).not.toContain("data:image/");
+      });
+
+      test("disabling replay drops a recording still being compressed", async ({
+        page,
+        request,
+      }) => {
+        const uploads: string[] = [];
+        page.on("request", (r) => {
+          if (r.method() === "POST" && r.url().endsWith("/recordings"))
+            uploads.push(r.url());
+        });
+        await page.goto(fixture);
+        await page.waitForFunction(() => (window as any).ready);
+        await page.evaluate(async () => {
+          const w = window as any;
+          await w.sdk.refreshConfig();
+          // Hold just the worker response. The policy arrives through real OpAMP.
+          const transport = w.sdk.getClient().recordings;
+          const gzip = transport.gzipOffThread.bind(transport);
+          transport.gzipOffThread = async (text: string) => {
+            await new Promise((resolve) => {
+              w.finishCompression = resolve;
+            });
+            return gzip(text);
+          };
+        });
+        await page.locator("#error").click();
+        await page.waitForFunction(
+          () => (window as any).finishCompression !== undefined,
+        );
+        const rules = base + "/api/sdk-config/rules";
+        const headers = { Authorization: "Bearer " + token };
+        const rule = await request.post(`${rules}?projectId=${projectId}`, {
+          headers,
+          data: {
+            name: "Pause replay",
+            enabled: true,
+            conditions: {},
+            settings: { replay: { mode: "off" } },
+          },
+        });
+        expect(rule.ok()).toBe(true);
+        const id = (await rule.json()).id;
+        try {
+          await page.evaluate(() => (window as any).sdk.refreshConfig());
+          expect(
+            await page.evaluate(() =>
+              (window as any).sdk.getClient().replay.currentMode(),
+            ),
+          ).toBe("off");
+          await page.evaluate(async () => {
+            const w = window as any;
+            w.finishCompression();
+            await w.sdk.shutdown();
+          });
+          expect(uploads).toEqual([]);
+        } finally {
+          const removed = await request.delete(
+            `${rules}/${id}?projectId=${projectId}`,
+            { headers },
+          );
+          expect(removed.ok()).toBe(true);
+        }
+      });
+
+
+      test("evicts the oldest recording if a retry would exceed the queue limit", async ({ page }) => {
+        let reply!: () => void;
+        const blocked = new Promise<void>(resolve => { reply = resolve; });
+        const saved: number[] = [];
+        let first = true;
+        await page.route("**/api/recordings", async route => {
+          if (route.request().method() !== "POST") return route.continue();
+          if (first) {
+            first = false;
+            await blocked;
+            return route.fulfill({
+              status: 429,
+              headers: { "Retry-After": "1", "Access-Control-Allow-Origin": "*", "Access-Control-Expose-Headers": "Retry-After" },
+            });
+          }
+          const result = await route.fetch();
+          saved.push(result.status());
+          await route.fulfill({ response: result });
+        });
+        await page.goto(fixture);
+        await page.waitForFunction(() => (window as any).ready);
+        await page.evaluate(() => (window as any).sdk.refreshConfig());
+        const enqueue = ({ from, to }: { from: number; to: number }) => {
+          const client = (window as any).sdk.getClient();
+          const sessionId = client.currentSessionId();
+          for (let i = from; i <= to; i++) {
+            const timestamp = Date.now();
+            client.recordings.send([{
+              sessionId,
+              segmentIndex: i,
+              events: [{ type: 4, timestamp, data: { href: location.origin, width: 800, height: 600 } }],
+            }]);
+          }
+        };
+        await page.evaluate(enqueue, { from: 0, to: 0 });
+        await expect.poll(() => first).toBe(false);
+        await page.evaluate(enqueue, { from: 1, to: 20 });
+        // Let the extra sends schedule their drain before the first upload fails.
+        await page.evaluate(() => new Promise<void>(resolve => setTimeout(resolve, 0)));
+        reply();
+        const state = await page.evaluate(async () => {
+          const transport = (window as any).sdk.getClient().recordings;
+          await transport.inFlight;
+          return { pending: transport.pending(), failed: transport.failedSegments };
+        });
+        await expect.poll(() => saved.length, { timeout: 10_000 }).toBeGreaterThanOrEqual(20);
+        await page.evaluate(() => (window as any).sdk.shutdown());
+        expect(state).toEqual({ pending: 20, failed: 1 });
+        expect(saved).toEqual(Array(20).fill(200));
+      });
+
+      for (const action of ["flush", "shutdown"]) {
+        test(`replay honors Retry-After on ${action}`, async ({ page }) => {
+          const attempts: number[] = [];
+          const accepted: number[] = [];
+          await page.route("**/api/recordings", async (route) => {
+            if (route.request().method() !== "POST") return route.continue();
+            attempts.push(Date.now());
+            if (action === "shutdown" || attempts.length === 1) {
+              return route.fulfill({
+                status: 429,
+                headers: {
+                  "Retry-After": "1",
+                  "Access-Control-Allow-Origin": "*",
+                  "Access-Control-Expose-Headers": "Retry-After",
+                },
+              });
+            }
+            const result = await route.fetch();
+            accepted.push(result.status());
+            await route.fulfill({ response: result });
+          });
+          await page.goto(fixture);
+          await page.waitForFunction(() => (window as any).ready);
+          await page.evaluate(() => (window as any).sdk.refreshConfig());
+          await page.locator("#error").click();
+          await page.evaluate(
+            (action) => (window as any).sdk[action](),
+            action,
+          );
+          if (action === "shutdown") {
+            // Keep the page alive past the retry deadline to catch a surviving timer.
+            await page.waitForTimeout(1250);
+            expect(attempts).toHaveLength(1);
+            expect(accepted).toHaveLength(0);
+          } else {
+            await expect.poll(() => accepted).toEqual([200]);
+            expect(attempts).toHaveLength(2);
+            expect(attempts[1]! - attempts[0]!).toBeGreaterThanOrEqual(990);
+            await page.evaluate(() => (window as any).sdk.shutdown());
+          }
+        });
+      }
+    }
   });
 }

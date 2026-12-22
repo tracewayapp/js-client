@@ -463,6 +463,31 @@ describe("TracewayFrontendClient", () => {
     expect(events(records, "traceway.session.update")).toHaveLength(1);
   });
 
+  it("does not keep retrying refused recordings after shutdown", async () => {
+    vi.useFakeTimers();
+    try {
+      const requests: string[] = [];
+      vi.mocked(globalThis.fetch).mockImplementation(async (url) => {
+        if (String(url).endsWith("/recordings")) {
+          requests.push(String(url));
+          return new Response(null, { status: 429, headers: { "Retry-After": "1" } });
+        }
+        return new Response(null, { status: 200 });
+      });
+      start();
+      const recordings = (client as any).recordings;
+      recordings.send([{ sessionId: client.currentSessionId(), segmentIndex: 0, events: [{}] }]);
+      await client.shutdown();
+      const atStop = requests.length;
+      await vi.advanceTimersByTimeAsync(1100);
+      expect(requests.length).toBe(atStop);
+      expect(atStop).toBe(1);
+      expect(recordings.pending()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("charges an exception's clip that carries no session id to the session it was recorded in", () => {
     // Streaming, a clip goes up with only its exceptionId. Counted under no session, it reset the session's
     // traceway.collection.* counters, and the next segment overwrote what had been saved of them.

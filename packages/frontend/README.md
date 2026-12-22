@@ -393,6 +393,13 @@ reference, as under `"wifi"`:
   uploaded does not count), and spends at most 16 ms on them per snapshot; what is left is added at the next
   snapshot.
 
+When a tab is hidden or closed, the SDK reserves 44 KiB for replay across its final keepalive requests. If the
+last streaming segment is too large after compression, the SDK tries that segment again without the embedded
+picture copies. Page layout, image URL references and the final actions can then reach Traceway together. Both
+attempts share the same limit on synchronous compression work. The original copies still count toward the
+session's image allowance. If the smaller segment cannot fit either, a tab that resumes can upload the original.
+Closing the tab before an ordinary upload finishes can still lose those events.
+
 Where the browser allows it (a Worker with `OffscreenCanvas` and `createImageBitmap`), the scaling and encoding run
 in a Worker of the SDK's own, and the page's main thread only hands it each picture. The Worker also gzips the replay
 segments, with the browser's `CompressionStream`. At most 16 copies are made at a time; past that, a picture waits for

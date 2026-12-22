@@ -16,6 +16,126 @@ afterEach(() => {
 });
 
 describe("RecordingsTransport", () => {
+  it("counts a retry against the batch limit when the queue fills during upload", async () => {
+    vi.useFakeTimers();
+    let reply!: (result: Response) => void;
+    const posted: number[] = [];
+    const transport = new RecordingsTransport(
+      "u",
+      "t",
+      async (_url, init) => {
+        const { segments } = JSON.parse(strFromU8(gunzipSync(init!.body as Uint8Array)));
+        posted.push(segments[0].segmentIndex);
+        if (posted.length === 1)
+          return new Promise<Response>((resolve) => {
+            reply = resolve;
+          });
+        return response(200);
+      },
+      undefined,
+      undefined,
+      async (text) => gzipSync(strToU8(text)),
+    );
+    const send = (segmentIndex: number) => transport.send([{ sessionId: "s", segmentIndex, events: [{}] }]);
+    send(0);
+    await vi.advanceTimersByTimeAsync(0);
+    for (let i = 1; i <= 20; i++) send(i);
+    await vi.advanceTimersByTimeAsync(0);
+    reply(response(429, { "Retry-After": "1" }));
+    await vi.advanceTimersByTimeAsync(999);
+    expect(transport.pending()).toBe(20);
+    expect(transport.failedSegments).toBe(1);
+    expect(posted).toEqual([0]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(posted).toEqual(Array.from({ length: 21 }, (_, i) => i));
+    expect(transport.pending()).toBe(0);
+  });
+
+  it("discards a recording still compressing when its privacy settings change", async () => {
+    let finish!: (body: Uint8Array) => void;
+    const gzip = vi.fn(
+      () =>
+        new Promise<Uint8Array>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const fetchImpl = vi.fn(async () => response(200));
+    const transport = new RecordingsTransport("u", "t", fetchImpl, undefined, undefined, gzip);
+    transport.send([{ sessionId: "s", events: [{ value: "private" }] }]);
+    const flushing = transport.flush();
+    await Promise.resolve();
+    expect(gzip).toHaveBeenCalledOnce();
+    transport.discard();
+    finish(gzipSync(strToU8("discarded")));
+    await flushing;
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(transport.pending()).toBe(0);
+  });
+
+  it("respects Retry-After even if flushed again or the page is hidden", async () => {
+    vi.useFakeTimers();
+    const fetchImpl = vi.fn(async () => response(200));
+    fetchImpl.mockResolvedValueOnce(response(429, { "Retry-After": "2" }));
+    const transport = new RecordingsTransport("u", "t", fetchImpl, undefined, undefined, async () => null);
+    transport.send([{ sessionId: "s", segmentIndex: 0, events: [{}] }]);
+    await transport.flush();
+    await transport.flush();
+    transport.send([{ sessionId: "s", segmentIndex: 1, events: [{}] }], { unloading: true });
+    await vi.advanceTimersByTimeAsync(1999);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+    expect(transport.pending()).toBe(0);
+  });
+
+  it("keeps a late Retry-After across a privacy change without resending the old clip", async () => {
+    vi.useFakeTimers();
+    let reply!: (result: Response) => void;
+    const posted: number[] = [];
+    const transport = new RecordingsTransport(
+      "u",
+      "t",
+      async (_url, init) => {
+        const body = JSON.parse(strFromU8(gunzipSync(init!.body as Uint8Array)));
+        posted.push(body.segments[0].segmentIndex);
+        if (posted.length === 1)
+          return new Promise<Response>((resolve) => {
+            reply = resolve;
+          });
+        return response(200);
+      },
+      undefined,
+      undefined,
+      async () => null,
+    );
+    transport.send([{ sessionId: "s", segmentIndex: 0, events: [{}] }]);
+    await vi.advanceTimersByTimeAsync(0);
+    transport.discard();
+    transport.send([{ sessionId: "s", segmentIndex: 1, events: [{}] }]);
+    reply(response(503, { "Retry-After": "1" }));
+    await vi.advanceTimersByTimeAsync(999);
+    expect(posted).toEqual([0]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(posted).toEqual([0, 1]);
+    expect(transport.pending()).toBe(0);
+  });
+
+  it("applies a hidden page's Retry-After to the next upload", async () => {
+    vi.useFakeTimers();
+    const send = vi.fn(async () => response(200));
+    send.mockResolvedValueOnce(response(429, { "Retry-After": "1" }));
+    const transport = new RecordingsTransport("u", "t", send, undefined, undefined, async () => null);
+    transport.send([{ sessionId: "s", events: [{}] }], { unloading: true });
+    await vi.advanceTimersByTimeAsync(0);
+    transport.send([{ sessionId: "s", events: [{}] }]);
+    await transport.flush();
+    await vi.advanceTimersByTimeAsync(999);
+    expect(send).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(transport.failedSegments).toBe(1);
+  });
+
   it("compresses off the main thread when the browser can, and on it otherwise; a closing page's at once", async () => {
     const bodies: string[] = [];
     const fetchImpl = vi.fn(async (_url: unknown, init?: RequestInit) => {
@@ -171,6 +291,118 @@ describe("RecordingsTransport", () => {
     await vi.advanceTimersByTimeAsync(1_000);
     expect(bodies).toHaveLength(1);
     expect(JSON.parse(bodies[0]!).segments[0].segmentIndex).toBe(7);
+  });
+
+  // Two independent 32 KiB pictures are allowed in a segment, but together
+  // they cannot leave in the last keepalive request, even after compression.
+  function picture(seed: number) {
+    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let url = "data:image/jpeg;base64,";
+    for (let i = 0; i < 44_000; i++) {
+      seed ^= seed << 13;
+      seed ^= seed >>> 17;
+      seed ^= seed << 5;
+      url += alphabet[seed & 63];
+    }
+    return url;
+  }
+
+  function closingUpload() {
+    const requests: RequestInit[] = [];
+    const transport = new RecordingsTransport("u", "t", async (_input, request) => {
+      requests.push(request!);
+      return response(200);
+    }, undefined, undefined, async text => gzipSync(strToU8(text)));
+    const clip = {
+      sessionId: "s",
+      segmentIndex: 7,
+      events: [
+        { type: 2, data: { node: { childNodes: [1, 2].map(id => ({
+          id, tagName: "img", attributes: {
+            src: "/item-" + id, rr_width: "58px", rr_height: "46px", rr_dataURL: picture(id),
+          },
+        })) } } },
+        { type: 3, data: { source: 0, attributes: [{ id: 2, attributes: { rr_dataURL: null } }] } },
+        { type: 5, data: { tag: "review", payload: 'literal "rr_dataURL":"data:image/jpeg;base64,..."' } },
+      ],
+    };
+    return {
+      clip, requests, transport,
+      payload: () => JSON.parse(strFromU8(gunzipSync(requests[0]!.body as Uint8Array))).segments[0],
+    };
+  }
+
+  it("keeps the end of a closing replay when its embedded pictures exceed the keepalive budget", async () => {
+    const { clip, transport, requests, payload } = closingUpload();
+    const before = JSON.stringify(clip);
+    expect(gzipSync(strToU8(before)).byteLength).toBeGreaterThan(44 * 1024);
+    transport.send([clip], { unloading: true });
+    expect(requests).toHaveLength(1);
+    expect(requests[0]!.keepalive).toBe(true);
+    expect((requests[0]!.body as Uint8Array).byteLength).toBeLessThanOrEqual(44 * 1024);
+    const expected = JSON.parse(before);
+    for (const image of expected.events[0].data.node.childNodes) delete image.attributes.rr_dataURL;
+    expect(payload()).toEqual(expected);
+    expect(JSON.stringify(clip)).toBe(before);
+    await transport.flush();
+    expect(requests).toHaveLength(1);
+    expect(transport.failedSegments).toBe(0);
+  });
+
+  it("keeps all copies when the closing replay compresses to fit", () => {
+    const { clip, transport, requests, payload } = closingUpload();
+    const nodes = clip.events[0]!.data.node!.childNodes;
+    for (const image of nodes) image.attributes.rr_dataURL = "data:image/jpeg;base64," + "A".repeat(44_000);
+    transport.send([clip], { unloading: true });
+    expect(requests).toHaveLength(1);
+    expect(payload()).toEqual(clip);
+  });
+
+  it("keeps the full replay queued when even the layout is too large for keepalive", async () => {
+    const { clip, transport, requests, payload } = closingUpload();
+    clip.events[2]!.data.payload = picture(3) + picture(4);
+    transport.send([clip], { unloading: true });
+    expect(requests).toHaveLength(0);
+    expect(transport.pending()).toBe(1);
+    await transport.flush();
+    expect(requests).toHaveLength(1);
+    expect(requests[0]!.keepalive).toBe(false);
+    expect(payload()).toEqual(clip);
+  });
+
+  it("keeps a previously queued replay intact when a smaller closing segment leaves", async () => {
+    const { clip, transport, requests } = closingUpload();
+    transport.send([clip]);
+    transport.send([{ sessionId: "s", segmentIndex: 8, events: [{ type: 2 }] }], { unloading: true });
+    expect(requests).toHaveLength(1);
+    expect(transport.pending()).toBe(1);
+    await transport.flush();
+    expect(requests).toHaveLength(2);
+    expect(JSON.parse(strFromU8(gunzipSync(requests[1]!.body as Uint8Array))).segments).toEqual([clip]);
+  });
+
+  it("counts the reduced layout against the remaining keepalive budget", async () => {
+    const { clip, transport, requests } = closingUpload();
+    transport.send([{ sessionId: "s", segmentIndex: 6, events: [{ text: picture(3) }] }]);
+    // The two layouts separately fit but their sum exceeds the shared limit.
+    clip.events[2]!.data.payload = picture(4);
+    transport.send([clip], { unloading: true });
+    expect(requests).toHaveLength(1);
+    expect(transport.pending()).toBe(1);
+    await transport.flush();
+    expect(requests).toHaveLength(2);
+    expect(requests[1]!.keepalive).toBe(false);
+    expect(JSON.parse(strFromU8(gunzipSync(requests[1]!.body as Uint8Array))).segments).toEqual([clip]);
+  });
+
+  it("does not rewrite an exception clip when the page is hidden", async () => {
+    const { clip, transport, requests, payload } = closingUpload();
+    const exception = { ...clip, exceptionId: "e" };
+    transport.send([exception], { unloading: true });
+    expect(requests).toHaveLength(0);
+    await transport.flush();
+    expect(requests).toHaveLength(1);
+    expect(payload()).toEqual(exception);
   });
 
   it("uses keepalive while the page unloads, within the browser's budget", () => {

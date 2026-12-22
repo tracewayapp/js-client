@@ -1302,6 +1302,7 @@ export class TracewayFrontendClient {
     this.routeTiming = null;
     await this.flush().catch(() => undefined);
     stop([
+      () => this.recordings.discard(),
       () => this.metrics.stop(),
       () => this.persistence.stop(),
       () => this.tracewayPersistence?.stop(),

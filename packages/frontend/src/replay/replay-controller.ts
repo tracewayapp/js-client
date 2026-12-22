@@ -125,29 +125,9 @@ export class ReplayController {
     this.bufferedBytes = kept.reduce((sum, entry) => sum + entry.bytes, 0);
 
     const session = this.session.current();
-    if (this.mode === "buffer" && session) {
-      const drained = this.recorder.drainCurrent();
-      this.recorder.startFresh();
-      if (drained) {
-        exposes[out.length] = drained.markExposed;
-        out.push({
-          sessionId: session.id,
-          segmentIndex: this.currentIndex ?? this.session.nextSegmentIndex(),
-          events: drained.events,
-          startedAt: drained.startedAt,
-          endedAt: drained.endedAt,
-          ...(exceptionId ? { exceptionId } : {}),
-        });
-        this.currentIndex = null;
-      }
-      if (out.length > 0) {
-        this.lastFlushSegments = this.transport.send(out, { unloading, onAdmitted });
-        this.persistImageBytes(session.id);
-      }
-      return;
-    }
-
-    const partial = this.recorder.peekCurrent();
+    const rotate = this.mode === "buffer" && session;
+    const partial = rotate ? this.recorder.drainCurrent() : this.recorder.peekCurrent();
+    if (rotate) this.recorder.startFresh();
     if (partial) {
       const segment: RecordingSegment = {
         events: partial.events,
@@ -158,6 +138,7 @@ export class ReplayController {
         this.currentIndex ??= this.session.nextSegmentIndex();
         segment.sessionId = session.id;
         segment.segmentIndex = this.currentIndex;
+        if (rotate) this.currentIndex = null;
       }
       if (exceptionId) segment.exceptionId = exceptionId;
       // An exception's clip is played on its own. After the segment left with the hidden tab, or the session

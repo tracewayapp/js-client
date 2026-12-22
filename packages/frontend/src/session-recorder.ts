@@ -165,20 +165,18 @@ export class SessionRecorder {
   } | null {
     if (this.current.events.length === 0) return null;
     this.current.images.completeLayout();
-    const lastTs =
-      this.current.events[this.current.events.length - 1]!.timestamp;
-    return {
-      events: this.current.events.slice(),
-      startedAt: this.current.startedAt,
-      endedAt: new Date(lastTs).toISOString(),
-      markExposed: this.exposes(this.current),
-    };
+    return this.forUpload(this.current, this.current.events.slice());
   }
 
-  /** The session is charged for the pictures of `segment` that no upload carried before. */
-  private exposes(segment: Segment): () => void {
-    return () => {
-      this.images.bytes += segment.images.expose();
+  /** A nonempty clip ends with its last recorded event, including when a page closes. */
+  private forUpload(segment: Segment, events = segment.events) {
+    return {
+      events,
+      startedAt: segment.startedAt,
+      endedAt: new Date(events[events.length - 1]!.timestamp).toISOString(),
+      markExposed: () => {
+        this.images.bytes += segment.images.expose();
+      },
     };
   }
 
@@ -214,16 +212,7 @@ export class SessionRecorder {
     // they observe a stable recorder state. `endedAt` is the timestamp of
     // the last event included in the segment.
     if (this.onSegmentReady && completed.events.length > 0) {
-      const lastTs = completed.events[completed.events.length - 1]!.timestamp;
-      // Subscriber errors must not break recording — rrweb keeps emitting.
-      guarded("replay", () =>
-        this.onSegmentReady!({
-          events: completed.events,
-          startedAt: completed.startedAt,
-          endedAt: new Date(lastTs).toISOString(),
-          markExposed: this.exposes(completed),
-        }),
-      );
+      guarded("replay", () => this.onSegmentReady!(this.forUpload(completed)));
     }
   }
 
@@ -258,14 +247,7 @@ export class SessionRecorder {
   } | null {
     if (this.current.events.length === 0) return null;
     this.current.images.completeLayout();
-    const completed = this.replaceCurrent();
-    const lastTs = completed.events[completed.events.length - 1]!.timestamp;
-    return {
-      events: completed.events,
-      startedAt: completed.startedAt,
-      endedAt: new Date(lastTs).toISOString(),
-      markExposed: this.exposes(completed),
-    };
+    return this.forUpload(this.replaceCurrent());
   }
 
   /**
@@ -298,17 +280,10 @@ export class SessionRecorder {
   getSegments(): { events: eventWithTime[]; timestamp: string }[] {
     this.current.images.completeLayout();
     const segments: { events: eventWithTime[]; timestamp: string }[] = [];
-    if (this.previous && this.previous.events.length > 0) {
-      segments.push({
-        events: this.previous.events,
-        timestamp: this.previous.startedAt,
-      });
-    }
-    if (this.current.events.length > 0) {
-      segments.push({
-        events: this.current.events,
-        timestamp: this.current.startedAt,
-      });
+    for (const segment of [this.previous, this.current]) {
+      if (segment?.events.length) {
+        segments.push({ events: segment.events, timestamp: segment.startedAt });
+      }
     }
     return segments;
   }
@@ -324,18 +299,11 @@ export class SessionRecorder {
    */
   getClipEvents(): eventWithTime[] {
     this.current.images.completeLayout();
-    if (this.current.events.length > 0) return this.current.events;
-    if (this.previous && this.previous.events.length > 0) {
-      return this.previous.events;
-    }
-    return [];
+    return this.current.events.length ? this.current.events : this.previous?.events ?? [];
   }
 
   hasSegments(): boolean {
-    return (
-      this.current.events.length > 0 ||
-      (this.previous !== null && this.previous.events.length > 0)
-    );
+    return !!(this.current.events.length || this.previous?.events.length);
   }
 
   /**
@@ -350,8 +318,6 @@ export class SessionRecorder {
   }
 
   flush(): void {
-    this.previous = null;
-    this.replaceCurrent();
-    if (this.stopFn) this.snapshot();
+    this.startFresh();
   }
 }
