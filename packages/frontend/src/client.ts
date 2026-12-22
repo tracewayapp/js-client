@@ -131,6 +131,7 @@ import {
 export const SDK_VERSION = packageVersion;
 const SCOPE_NAME = "@tracewayapp/frontend";
 const HEALTH_DELAY_MS = 1_000;
+const UTF8 = new TextEncoder();
 const MAX_HEALTH_DELAY_MS = 300_000;
 /** A flush hands the whole buffer to the batch processor at once; its default queue of 2048 drops the rest. */
 const FLUSH_QUEUE_SIZE = 16_384;
@@ -411,27 +412,29 @@ export interface TracewayFrontendOptions {
   spanExporter?: SpanExporter;
 }
 
+function webStorage(perTab: boolean): Storage | null {
+  return perTab
+    ? typeof sessionStorage === "undefined"
+      ? null
+      : sessionStorage
+    : typeof localStorage === "undefined"
+      ? null
+      : localStorage;
+}
+
 function storageGet(key: string, perTab = false): string | null {
   try {
-    if (perTab)
-      return typeof sessionStorage === "undefined"
-        ? null
-        : sessionStorage.getItem(key);
-    return typeof localStorage === "undefined"
-      ? null
-      : localStorage.getItem(key);
+    return webStorage(perTab)?.getItem(key) ?? null;
   } catch {
     return null;
   }
 }
 
-function storageSet(key: string, value: string, perTab = false): void {
+function storageSet(key: string, value: string | null, perTab = false): void {
   try {
-    if (perTab) {
-      if (typeof sessionStorage !== "undefined")
-        sessionStorage.setItem(key, value);
-    } else if (typeof localStorage !== "undefined")
-      localStorage.setItem(key, value);
+    const store = webStorage(perTab);
+    if (value === null) store?.removeItem(key);
+    else store?.setItem(key, value);
   } catch {
     // Blocked storage only means a new instance id per page.
   }
@@ -480,6 +483,10 @@ export class TracewayFrontendClient {
 
   private savedProgressVersion = -1;
 
+  private key(name: string): string {
+    return `traceway:${name}:${this.token}`;
+  }
+
   private saveTriggerProgress(): void {
     if (this.triggers.progressVersion === this.savedProgressVersion) return;
     this.savedProgressVersion = this.triggers.progressVersion;
@@ -489,13 +496,13 @@ export class TracewayFrontendClient {
     });
     if (progress === this.savedTriggerProgress) return;
     this.savedTriggerProgress = progress;
-    storageSet(`traceway:trigger-progress:${this.token}`, progress, true);
+    storageSet(this.key("trigger-progress"), progress, true);
   }
 
   private restoreTriggerProgress(): void {
     try {
       const saved = JSON.parse(
-        storageGet(`traceway:trigger-progress:${this.token}`, true) ?? "{}",
+        storageGet(this.key("trigger-progress"), true) ?? "{}",
       );
       if (saved.sessionId === this.sessions.currentId())
         this.triggers.restoreProgress(saved.progress);
@@ -596,7 +603,7 @@ export class TracewayFrontendClient {
         ? url.toString()
         : url.toString().replace(/\/+$/, "") + `/v1/${kind}`;
     }
-    const instanceKey = `traceway:instance:${this.token}`;
+    const instanceKey = this.key("instance");
     const storedInstanceId = storageGet(instanceKey);
     this.instanceId =
       storedInstanceId &&
@@ -662,7 +669,7 @@ export class TracewayFrontendClient {
         const accepted = this.collectionBudget.admit(
           // A streaming exception's clip goes up without a session; it counts against the one it was recorded in.
           segment.sessionId ?? this.sessions.currentId(),
-          new TextEncoder().encode(serialized).byteLength,
+          UTF8.encode(serialized).byteLength,
           segment.events.length,
         );
         if (!accepted) this.scheduleHealth();
@@ -673,7 +680,7 @@ export class TracewayFrontendClient {
       this.gates.of(this.endpoints.recordings),
     );
     this.sessions = new SessionManager({
-      storeKey: `traceway:session:${token}`,
+      storeKey: this.key("session"),
       reportingEnabled: () => this.control.settings().sessions.enabled,
       onStart: (session, resumed) => this.onSessionStart(session, resumed),
       onEnd: (session, endedAtMs, unloading) =>
@@ -837,7 +844,7 @@ export class TracewayFrontendClient {
           }
           const accepted = this.collectionBudget.admit(
             this.sessions.currentId(),
-            new TextEncoder().encode(body).byteLength,
+            UTF8.encode(body).byteLength,
             events,
           );
           if (!accepted) this.scheduleHealth();
@@ -1256,31 +1263,27 @@ export class TracewayFrontendClient {
     this.collectionBudget.persist();
     // Started before anything is awaited: while a page unloads, the storage writes below finish in a later
     // task that never runs, and requests not yet started by then are never sent.
-    const sent = Promise.all([
-      this.logSink.forceFlush(),
-      this.tracewaySink?.forceFlush(),
-      this.spanSink.forceFlush(),
-      this.recordings.flush(),
-    ]);
+    const flushAll = () =>
+      Promise.all([
+        this.logSink.forceFlush(),
+        this.tracewaySink?.forceFlush(),
+        this.spanSink.forceFlush(),
+        this.recordings.flush(),
+      ]);
+    const sent = flushAll();
     sent.catch(() => undefined);
     await this.persistence.flush();
     await this.tracewayPersistence?.flush();
     // What the storage writes above queued for sending.
     await sent;
-    await Promise.all([
-      this.logSink.forceFlush(),
-      this.tracewaySink?.forceFlush(),
-      this.spanSink.forceFlush(),
-      this.recordings.flush(),
-    ]);
+    await flushAll();
   }
 
   async shutdown(): Promise<void> {
-    if (this.healthTimer !== null) clearTimeout(this.healthTimer);
-    this.healthTimer = null;
-    if (this.overrideTimer !== null) clearTimeout(this.overrideTimer);
-    this.overrideTimer = null;
-    if (this.describeTimer !== null) clearTimeout(this.describeTimer);
+    for (const name of ["healthTimer", "overrideTimer", "describeTimer"] as const) {
+      if (this[name] !== null) clearTimeout(this[name]);
+      this[name] = null;
+    }
     const stop = (steps: Array<() => void>) => {
       // One by one: a step that fails must not leave the listeners, wrappers or timers of the others running.
       for (const step of steps) guarded("shutdown", step);
@@ -1595,7 +1598,7 @@ export class TracewayFrontendClient {
         {
           method: "POST",
           keepalive:
-            keepalive && new TextEncoder().encode(body).byteLength < 60 * 1024,
+            keepalive && UTF8.encode(body).byteLength < 60 * 1024,
           headers: {
             ...(tracewayOnly
               ? { Authorization: `Bearer ${this.token}` }
@@ -1616,12 +1619,8 @@ export class TracewayFrontendClient {
     }
   }
 
-  private configCacheKey(): string {
-    return `traceway:config:${this.token}`;
-  }
-
   private applyCachedConfig(): void {
-    const raw = storageGet(this.configCacheKey());
+    const raw = storageGet(this.key("config"));
     if (!raw) return;
     try {
       const cached = JSON.parse(raw) as { hash?: string; body?: string };
@@ -1663,15 +1662,20 @@ export class TracewayFrontendClient {
       // A server without remote config: the cached settings came from elsewhere.
       onUnsupported: () => {
         debugLog("this server has no remote config; local settings apply");
-        this.control.applyRemote({});
+        this.clearRemoteConfig();
         this.confirmCaptures();
       },
       onUnauthorized: () => {
         debugLog("the project token was rejected; remote config is off");
-        this.control.applyRemote({});
+        this.clearRemoteConfig();
       },
     });
     this.opamp.start();
+  }
+
+  private clearRemoteConfig(): void {
+    storageSet(this.key("config"), null);
+    this.control.applyRemote({});
   }
 
   private confirmCaptures(): void {
@@ -1712,7 +1716,7 @@ export class TracewayFrontendClient {
           ? value.length <= 1024
           : ["number", "boolean"].includes(typeof value))
       ) {
-        bytes += new TextEncoder().encode(key + value).byteLength;
+        bytes += UTF8.encode(key + value).byteLength;
         if (bytes > MAX_DESCRIBED_BYTES) break;
         nonIdentifying[key] = value;
       }
@@ -1747,7 +1751,7 @@ export class TracewayFrontendClient {
     const hash = Array.from(config.configHash, (b) =>
       b.toString(16).padStart(2, "0"),
     ).join("");
-    storageSet(this.configCacheKey(), JSON.stringify({ hash, body }));
+    storageSet(this.key("config"), JSON.stringify({ hash, body }));
     debugLog(`remote config applied (${hash})`);
     this.logger?.emit({
       eventName: EVENT_CONFIG_APPLIED,
@@ -1765,10 +1769,6 @@ export class TracewayFrontendClient {
       // Not poll(): that joins a poll already under way, which described the client before the change.
       void this.opamp?.refresh();
     }, 2_000);
-  }
-
-  private capturesKey(): string {
-    return `traceway:captures:${this.token}`;
   }
 
   /**
@@ -1794,7 +1794,7 @@ export class TracewayFrontendClient {
     let done: Array<{ id: string; untilMs: number }> = [];
     try {
       done = (
-        JSON.parse(storageGet(this.capturesKey(), true) ?? "[]") as Array<{
+        JSON.parse(storageGet(this.key("captures"), true) ?? "[]") as Array<{
           id: string;
           untilMs: number;
         }>
@@ -1823,7 +1823,7 @@ export class TracewayFrontendClient {
       done.push({ id: capture.id, untilMs });
       changed = true;
     }
-    if (changed) storageSet(this.capturesKey(), JSON.stringify(done), true);
+    if (changed) storageSet(this.key("captures"), JSON.stringify(done), true);
   }
 
   private applyReplay(): void {
@@ -2110,19 +2110,15 @@ export class TracewayFrontendClient {
   ): void {
     const now = Date.now();
     switch (action.type) {
-      case "flush":
-        this.router?.flushBuffered(
-          now - action.lookbackSeconds * 1000,
-          selectorSet(action.signals),
-          now,
-        );
-        this.persistence.afterRestore(() =>
+      case "flush": {
+        const flush = () =>
           this.router?.flushBuffered(
             now - action.lookbackSeconds * 1000,
             selectorSet(action.signals),
             now,
-          ),
-        );
+          );
+        flush();
+        this.persistence.afterRestore(flush);
         if (action.replay)
           this.replay.flush(
             action.lookbackSeconds * 1000,
@@ -2130,6 +2126,7 @@ export class TracewayFrontendClient {
             this.unloading,
           );
         return;
+      }
       case "stream":
         this.streamFor(
           action.signals ?? ["*"],
@@ -2160,16 +2157,12 @@ export class TracewayFrontendClient {
     }
   }
 
-  private localCapturesKey(): string {
-    return `traceway:local-captures:${this.token}`;
-  }
-
   private readLocalCaptures(): LocalCapture[] {
     try {
       const now = Date.now();
       return (
         JSON.parse(
-          storageGet(this.localCapturesKey()) ?? "[]",
+          storageGet(this.key("local-captures")) ?? "[]",
         ) as LocalCapture[]
       ).filter((c) => c.untilMs > now);
     } catch {
@@ -2241,7 +2234,7 @@ export class TracewayFrontendClient {
       true,
       `local:${triggerId}`,
     );
-    storageSet(this.localCapturesKey(), JSON.stringify(captures));
+    storageSet(this.key("local-captures"), JSON.stringify(captures));
   }
 
   /** Remembers, per tab, that a local capture's lookback was uploaded; false when it already was. */
@@ -2329,7 +2322,7 @@ export class TracewayFrontendClient {
     this.triggers.resetSession();
     try {
       const saved = JSON.parse(
-        storageGet(`traceway:trigger-limits:${this.token}`, true) ?? "{}",
+        storageGet(this.key("trigger-limits"), true) ?? "{}",
       );
       if (saved.sessionId === session.id)
         this.triggers.restoreSessionLimits(saved.limits);

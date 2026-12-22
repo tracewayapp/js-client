@@ -1,7 +1,7 @@
 {
   "name": "@tracewayapp/react-native",
-  "version": "2.2.0",
-  "description": "Traceway React Native SDK \u2014 OpenTelemetry logs, traces and metrics from JavaScript, session replay from the native Android and iOS recorders",
+  "version": "2.3.0",
+  "description": "Traceway React Native SDK — OpenTelemetry logs, traces and metrics from JavaScript, session replay from the native Android and iOS recorders",
   "license": "MIT",
   "main": "./dist/index.js",
   "module": "./dist/index.mjs",
@@ -42,8 +42,8 @@
     "@opentelemetry/resources": "2.12.0",
     "@opentelemetry/sdk-logs": "0.223.0",
     "@opentelemetry/sdk-trace": "2.12.0",
-    "@tracewayapp/core": "2.2.0",
-    "@tracewayapp/opamp": "2.2.0",
+    "@tracewayapp/core": "2.3.0",
+    "@tracewayapp/opamp": "2.3.0",
     "fflate": "^0.8.2"
   },
   "peerDependencies": {

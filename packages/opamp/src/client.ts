@@ -272,11 +272,11 @@ export class OpampHttpClient {
     }
     if (this.stopped) return;
     this.backoffMs = 0;
-    this.handle(message);
-    if (!this.stopped) this.options.onConnected?.();
+    const applied = this.handle(message);
+    if (applied && !this.stopped) this.options.onConnected?.();
   }
 
-  private handle(message: ServerToAgent): void {
+  private handle(message: ServerToAgent): boolean {
     if (message.newInstanceUid?.length === 16) {
       this.uid = message.newInstanceUid;
       this.options.onInstanceUidChange?.(this.uid);
@@ -293,6 +293,7 @@ export class OpampHttpClient {
     }
 
     let reportNow = false;
+    let applied = true;
     if (
       message.remoteConfig &&
       !sameBytes(
@@ -309,6 +310,7 @@ export class OpampHttpClient {
           errorMessage: err instanceof Error ? err.message : String(err),
         };
       }
+      applied = result.applied;
       this.status = result.applied
         ? {
             lastRemoteConfigHash: message.remoteConfig.configHash,
@@ -331,10 +333,11 @@ export class OpampHttpClient {
       this.immediatePolls++ < MAX_IMMEDIATE_POLLS
     ) {
       this.schedule(0);
-      return;
+      return applied;
     }
     this.immediatePolls = 0;
     this.schedule(this.intervalMs);
+    return applied;
   }
 
   private backOff(retryAfterMs: number | null): void {

@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.3.0
+
+All ten active npm packages share this version. Applications using 2.2 can keep their existing configuration.
+
+- **Browser replay reliability & consent**: revoking or disabling replay invalidates work still compressing in the Worker; `Retry-After` deadlines are honored across flushes, `pagehide`, `discard()`, and shutdown (capped at one day); retries respect the upload queue limit; `RefusalGate` is rechecked after async compression; oversized closing-tab segments strip inline `rr_dataURL` copies (including 528–1,056 KiB batches) so final layout and events still leave via `keepalive`.
+- **Session boundaries & privacy**: browser and React Native sessions stay within opt-in boundaries without backdating to unreported launches or leaking pre-opt-in referrers; `pagehide`/`shutdown()` check for inactivity expiry and clamp `maxDurationMs`; stored sessions reject invalid segment indices and future timestamps; React Native snapshots reported user attributes (respecting the 1 MiB iOS `UserDefaults` limit) so recovered session ends never inherit the next user.
+- **Remote config & OpAMP**: active capture and trigger overrides bypass `replay.sessionSampleRate`; cached captures wait for OpAMP confirmation; 401/403/404 clears stale cached config from persistent storage; `onConnected` does not fire when `onRemoteConfig` fails.
+- **Symbolication, bundler & tooling**: Rollup plugin tolerates malformed `.map` JSON and uppercase debug IDs; shared `TextEncoder` reduces hot-path allocations; web store test harnesses strip authorization headers from exports and keep WebM fallbacks when MP4 conversion is unavailable.
+
+The Git tag also includes shutdown/concurrency and middleware fixes in the deprecated backend and NestJS packages. Neither package is part of the npm release.
+
 ## 2.2.0
 
 All ten active npm packages share this version. Applications using 2.1 can keep their existing configuration.

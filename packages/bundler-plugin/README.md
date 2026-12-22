@@ -17,7 +17,7 @@ Vite, Rollup, and webpack plugins that inject [ECMA-426 debug IDs](https://githu
 
 [Traceway](https://tracewayapp.com) is a completely open-source error tracking platform. You can [self-host](https://docs.tracewayapp.com/server) it or use [Traceway Cloud](https://tracewayapp.com).
 
-> **Version 2.2.0.** This package shares the browser SDK's version. Debug ID injection preserves leading directives such as `"use strict"` and `"use client"`. The entry points and debug ID format remain compatible with 1.x and 2.x.
+> **Version 2.3.0.** This package shares the browser SDK's version. Debug ID injection tolerates malformed source map JSON, accepts uppercase debug IDs, and preserves leading directives such as `"use strict"` and `"use client"`. The entry points and debug ID format remain compatible with 1.x and 2.x.
 
 ## What It Does
 

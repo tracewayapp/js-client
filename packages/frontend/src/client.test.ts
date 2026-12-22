@@ -927,9 +927,11 @@ describe("TracewayFrontendClient", () => {
       order.push("logSink.forceFlush");
       return Promise.resolve();
     });
-    vi.spyOn((client as any).metrics, "flush").mockImplementation((unloading: boolean) => {
-      order.push(`metrics.flush(${unloading})`);
-    });
+    vi.spyOn((client as any).metrics, "flush").mockImplementation(
+      (unloading: unknown) => {
+        order.push(`metrics.flush(${unloading})`);
+      },
+    );
     const session = (client as any).sessions.current();
     (client as any).onSessionEnd(session, Date.now(), true);
     expect(order.indexOf("emit:session.end")).toBeLessThan(

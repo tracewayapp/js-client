@@ -17,6 +17,12 @@ Official JavaScript / TypeScript client SDKs for [Traceway](https://tracewayapp.
 
 [Traceway](https://tracewayapp.com) is a completely open-source error tracking platform. You can [self-host](https://docs.tracewayapp.com/server) it or use [Traceway Cloud](https://tracewayapp.com).
 
+## Changes in 2.3.0
+
+Upgrading from 2.2? Update the Traceway packages you install directly to 2.3.0 together. Keep your existing initialization and collection settings.
+
+Browser replay now honors `Retry-After` and revocation across async Worker compression, shutdown and queue limits, and strips inline images from oversized closing-tab segments so final events still upload. Browser and React Native sessions keep strict opt-in boundaries and accurate user attribution across restarts, and OpAMP clears stale cached settings on 401/403/404. See the [changelog](CHANGELOG.md) for full details.
+
 ## Changes in 2.2.0
 
 Upgrading from 2.1? Update the Traceway packages you install directly to 2.2.0 together. Keep your existing initialization and collection settings.

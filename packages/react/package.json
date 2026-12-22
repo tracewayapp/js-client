@@ -1,6 +1,6 @@
 {
   "name": "@tracewayapp/react",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "description": "Traceway React integration with ErrorBoundary and hooks",
   "license": "MIT",
   "main": "./dist/index.js",
@@ -25,8 +25,8 @@
     "dev": "tsup --watch"
   },
   "dependencies": {
-    "@tracewayapp/core": "2.2.0",
-    "@tracewayapp/frontend": "2.2.0"
+    "@tracewayapp/core": "2.3.0",
+    "@tracewayapp/frontend": "2.3.0"
   },
   "peerDependencies": {
     "react": ">=18.0.0",

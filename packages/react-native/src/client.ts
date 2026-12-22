@@ -909,6 +909,7 @@ export class TracewayReactNativeClient {
     guarded("shutdown", () => this.opamp?.stop());
     this.opamp = null;
     guarded("shutdown", () => {
+      this.sessions.check();
       const session = this.sessions.current();
       if (session) this.emitSessionEvent(EVENT_SESSION_UPDATE, session);
     });
@@ -1110,6 +1111,7 @@ export class TracewayReactNativeClient {
       // A server without remote config: the cached settings came from elsewhere.
       onUnsupported: () => {
         debugLog("this server has no remote config; local settings apply");
+        this.store.set(this.configCacheKey(), null);
         this.control.applyRemote({});
         this.confirmCaptures();
       },
@@ -1117,6 +1119,7 @@ export class TracewayReactNativeClient {
         debugLog(
           "the server refused remote config for this project (its token, or a project type without it); local settings apply",
         );
+        this.store.set(this.configCacheKey(), null);
         this.control.applyRemote({});
       },
     });

@@ -165,7 +165,7 @@ export class RecordingsTransport {
               this.trimQueue(batch);
               continue;
             }
-            outcome = await this.request(body, false);
+            outcome = this.gate?.paused() ? "drop" : await this.request(body, false);
           } catch {
             // Retry network errors.
           }
@@ -197,13 +197,15 @@ export class RecordingsTransport {
       // its layout under the same work and wire limits. Start from the exact
       // admitted snapshot. Keep URL references, dimensions and null resets.
       // Should that still not fit, a resumed tab can send the original batch.
-      if (body.byteLength > budget && batch === closing && batch.body.length <= input && batch.body.includes("rr_dataURL")) {
+      if (body.byteLength > budget && batch === closing && batch.body.includes("rr_dataURL")) {
         try {
           const layout = JSON.stringify(JSON.parse(batch.body), (key, value) =>
             key === "rr_dataURL" && typeof value === "string" && value.startsWith("data:image/") ? undefined : value,
           );
-          input -= layout.length;
-          body = gzipSync(strToU8(layout));
+          if (layout.length <= input) {
+            input -= layout.length;
+            body = gzipSync(strToU8(layout));
+          }
         } catch {
           // A deeply nested snapshot may exceed the replacer's stack.
         }
@@ -266,7 +268,7 @@ export class RecordingsTransport {
     if ([400, 401, 403, 404, 413, 422].includes(response.status)) return "drop";
     const delay = Number(response.headers.get("Retry-After")) * 1000;
     if (Number.isFinite(delay) && delay > 0)
-      this.retryAt = Math.max(this.retryAt, Date.now() + delay);
+      this.retryAt = Math.max(this.retryAt, Date.now() + Math.min(delay, 86_400_000));
     return "retry";
   }
 }

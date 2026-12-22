@@ -35,8 +35,14 @@ export function readStoredSession(key: string): StoredSession | null {
       typeof parsed.id !== "string" ||
       typeof parsed.startedAt !== "string" ||
       !Number.isFinite(parsed.startedAtMs) ||
+      parsed.startedAtMs < 0 ||
       !Number.isFinite(parsed.lastActivityMs) ||
-      !Number.isInteger(parsed.segmentIndex)
+      parsed.lastActivityMs < parsed.startedAtMs ||
+      !Number.isInteger(parsed.segmentIndex) ||
+      parsed.segmentIndex < 0 ||
+      parsed.segmentIndex >= 0x7fffffff ||
+      (parsed.entry != null &&
+        (typeof parsed.entry !== "object" || Array.isArray(parsed.entry)))
     ) {
       return null;
     }

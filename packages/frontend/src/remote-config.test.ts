@@ -444,6 +444,7 @@ describe("remote config over OpAMP", () => {
     await vi.waitFor(() =>
       expect(client.control.settings().captures).toEqual([]),
     );
+    expect(localStorage.getItem("traceway:config:tok")).toBeNull();
     expect(client.control.modeFor("custom")).toBe("buffer");
     expect(await exported("traceway.capture.started")).toHaveLength(0);
   });

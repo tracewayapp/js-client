@@ -1,6 +1,6 @@
 {
   "name": "@tracewayapp/jquery",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "description": "Traceway jQuery integration with automatic AJAX error capture and distributed tracing",
   "license": "MIT",
   "main": "./dist/index.js",
@@ -27,8 +27,8 @@
     "dev": "tsup --watch"
   },
   "dependencies": {
-    "@tracewayapp/core": "2.2.0",
-    "@tracewayapp/frontend": "2.2.0"
+    "@tracewayapp/core": "2.3.0",
+    "@tracewayapp/frontend": "2.3.0"
   },
   "repository": {
     "type": "git",

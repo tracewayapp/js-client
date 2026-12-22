@@ -108,9 +108,13 @@ export function tracewayDebugIds(): TracewayDebugIdPlugin {
         }
 
         if (mapJson !== undefined) {
-          const patched = addDebugIdToMap(mapJson, debugId);
-          if (patched !== mapJson) {
-            await writeFile(mapPath, patched);
+          try {
+            const patched = addDebugIdToMap(mapJson, debugId);
+            if (patched !== mapJson) {
+              await writeFile(mapPath, patched);
+            }
+          } catch {
+            // Malformed source map JSON: leave untouched rather than aborting the build.
           }
         }
       }

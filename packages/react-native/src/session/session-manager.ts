@@ -134,7 +134,11 @@ export class SessionManager {
     if (!idle && !tooLong) return;
     this.session = null;
     this.options.store.set(this.options.storeKey, null);
-    this.options.onEnd(current, idle ? this.lastActivityMs : now, false);
+    this.options.onEnd(
+      current,
+      idle ? this.lastActivityMs : current.startedAtMs + this.maxDurationMs,
+      false,
+    );
   }
 
   private open(): void {
@@ -144,7 +148,14 @@ export class SessionManager {
     let resumed = false;
     // Unreported launches can still correlate other signals. On opt-in,
     // neither resume nor close a session that never reported its start.
-    if (stored && (attributes === null || stored.reportedAttributes !== null)) {
+    if (
+      stored &&
+      stored.startedAtMs >= 0 &&
+      stored.startedAtMs <= now &&
+      stored.lastActivityMs >= stored.startedAtMs &&
+      stored.lastActivityMs <= now &&
+      (attributes === null || stored.reportedAttributes !== null)
+    ) {
       if (
         now - stored.lastActivityMs < this.inactivityMs &&
         now - stored.startedAtMs < this.maxDurationMs

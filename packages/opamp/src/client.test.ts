@@ -302,6 +302,21 @@ describe("OpampHttpClient", () => {
     expect(order).toEqual(["onRemoteConfig", "onConnected"]);
     opamp.stop();
   });
+
+  it("does not invoke onConnected when onRemoteConfig fails to apply", async () => {
+    const onConnected = vi.fn();
+    responses.push(
+      reply(200, serverToAgent({ config: "{bad json", hash: [43] })),
+    );
+    const { opamp } = client({
+      onRemoteConfig: () => ({ applied: false, errorMessage: "invalid" }),
+      onConnected,
+    });
+    opamp.start();
+    await opamp.poll();
+    expect(onConnected).not.toHaveBeenCalled();
+    opamp.stop();
+  });
 });
 
 describe("legacy capability detection", () => {

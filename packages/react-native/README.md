@@ -17,7 +17,7 @@ Errors, logs, requests and sessions of a React Native or Expo app, sent as OpenT
 
 [Traceway](https://tracewayapp.com) is a completely open-source error tracking platform. You can [self-host](https://docs.tracewayapp.com/server) it or use [Traceway Cloud](https://tracewayapp.com).
 
-> **Version 2.2.0** measures string request bodies in UTF-8 bytes. Since 2.1.0, the SDK uses the [browser SDK's](https://www.npmjs.com/package/@tracewayapp/frontend) telemetry pipeline for OTLP logs, traces and metrics, sessions, remote collection settings, triggers and captures. The native SDKs record wireframe replays. Versions 1.x and 2.0 posted reports to `/api/report` and recorded no screen. The 1.x calls still work. See [Upgrading from 1.x](#upgrading-from-1x).
+> **Version 2.3.0** preserves strict session opt-in boundaries and previous-user attribution across restarts (with a 1 MiB iOS `UserDefaults` guard), clears stale cached OpAMP settings on 401/403/404, and checks session expiry on shutdown. Since 2.1.0, the SDK uses the [browser SDK's](https://www.npmjs.com/package/@tracewayapp/frontend) telemetry pipeline for OTLP logs, traces and metrics, sessions, remote collection settings, triggers and captures. The native SDKs record wireframe replays. Versions 1.x and 2.0 posted reports to `/api/report` and recorded no screen. The 1.x calls still work. See [Upgrading from 1.x](#upgrading-from-1x).
 
 ## How it is built
 

@@ -141,20 +141,24 @@ export class SessionLifecycle {
     return new Date(this.startedAtMs);
   }
 
+  expiredAt(now = Date.now()): number | null {
+    if (this.ended) return null;
+    if (now - this.lastActivityMs >= this.inactivityMs) return this.lastActivityMs;
+    if (now - this.startedAtMs >= this.maxDurationMs)
+      return this.startedAtMs + this.maxDurationMs;
+    return null;
+  }
+
   private tick(): void {
-    if (this.ended) return;
-    const now = Date.now();
-    if (now - this.lastActivityMs >= this.inactivityMs) {
-      this.endSession(this.lastActivityMs);
-    } else if (now - this.startedAtMs >= this.maxDurationMs) {
-      this.endSession(now);
-    }
+    const end = this.expiredAt();
+    if (end !== null) this.endSession(end);
   }
 
   private handlePagehide(): void {
     this.unloaded = true;
+    const end = this.expiredAt() ?? Date.now();
     guarded("session", this.onUnloading);
-    this.endSession(Date.now());
+    this.endSession(end);
   }
 
   private handlePageshow(event: PageTransitionEvent): void {

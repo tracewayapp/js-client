@@ -416,6 +416,42 @@ describe("RecordingsTransport", () => {
         .keepalive,
     ).toBe(true);
   });
+
+  it("strips inline images on unload even when raw batch is between 528 KiB and 1056 KiB", () => {
+    const { clip, transport, requests, payload } = closingUpload();
+    // Grow inline image payload to ~600 KiB (> half of KEEPALIVE_BUDGET_BYTES * 24).
+    const nodes = clip.events[0]!.data.node!.childNodes;
+    nodes[0]!.attributes.rr_dataURL = "data:image/jpeg;base64," + picture(1).repeat(10);
+    nodes[1]!.attributes.rr_dataURL = "data:image/jpeg;base64," + picture(2).repeat(10);
+    const rawLen = JSON.stringify({ segments: [clip] }).length;
+    expect(rawLen).toBeGreaterThan(528 * 1024);
+    expect(rawLen).toBeLessThan(1056 * 1024);
+    transport.send([clip], { unloading: true });
+    expect(requests).toHaveLength(1);
+    expect(requests[0]!.keepalive).toBe(true);
+    expect(payload().events[0].data.node.childNodes[0].attributes.rr_dataURL).toBeUndefined();
+  });
+
+  it("caps Retry-After delays at one day so huge headers cannot wedge replay", async () => {
+    vi.useFakeTimers();
+    try {
+      const fetchImpl = vi
+        .fn<typeof fetch>()
+        .mockResolvedValueOnce(
+          new Response(null, { status: 429, headers: { "Retry-After": "999999999" } }),
+        )
+        .mockResolvedValue(response(200));
+      const transport = new RecordingsTransport("u", "t", fetchImpl);
+      transport.send([{ sessionId: "s", events: [{ type: 2 }] }]);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+      // After 1 day (+1s), retry fires instead of waiting 31 years.
+      await vi.advanceTimersByTimeAsync(86_401_000);
+      expect(fetchImpl).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("a recordings endpoint that refuses the token or the address (backoff)", () => {

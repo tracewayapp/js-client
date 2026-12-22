@@ -70,6 +70,7 @@ const RESOURCE_DIMENSIONS = [
   "traceway.sdk.version",
 ];
 
+const UTF8 = new TextEncoder();
 const MAX_BODY_BYTES = 60 * 1024;
 const MAX_HOSTS = 20;
 const MAX_CUSTOM_DIMENSIONS = 2;
@@ -840,7 +841,7 @@ export class MetricsRecorder implements PerformanceSink {
       resource[`custom.${key}`] = value;
     const payload = encodeMetrics(batch, resource, this.deps.scope);
     const body = JSON.stringify(payload);
-    if (new TextEncoder().encode(body).byteLength > MAX_BODY_BYTES) {
+    if (UTF8.encode(body).byteLength > MAX_BODY_BYTES) {
       const cells = batch.histograms.length + batch.sums.length;
       if (cells < 2) return;
       const half = Math.ceil(cells / 2);

@@ -38,7 +38,7 @@ export class CollectionFrameStore {
   private currentSetAt: number = Date.now();
   private sendQueue: TypedRing<CollectionFrame>;
   private lastUploadStarted: number | null = null;
-  private inFlight = false;
+  private inFlight: Promise<void> | null = null;
 
   private collectionTimer: ReturnType<typeof setInterval> | null = null;
   private metricsTimer: ReturnType<typeof setInterval> | null = null;
@@ -166,14 +166,13 @@ export class CollectionFrameStore {
       return;
     }
 
-    this.inFlight = true;
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), this.uploadTimeout);
     if (typeof timeout.unref === "function") {
       timeout.unref();
     }
 
-    fetch(this.apiUrl, {
+    const request = fetch(this.apiUrl, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -204,8 +203,11 @@ export class CollectionFrameStore {
       })
       .finally(() => {
         clearTimeout(timeout);
-        this.inFlight = false;
+        if (this.inFlight === request) {
+          this.inFlight = null;
+        }
       });
+    this.inFlight = request;
   }
 
   private collectSystemMetrics(): void {
@@ -231,6 +233,33 @@ export class CollectionFrameStore {
       this.metricsTimer = null;
     }
 
+    const deadline =
+      timeoutMs !== undefined ? Date.now() + timeoutMs : undefined;
+    const raceWithDeadline = async (work: Promise<void>): Promise<void> => {
+      if (deadline === undefined) {
+        await work;
+        return;
+      }
+      const remaining = Math.max(0, deadline - Date.now());
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          work,
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, remaining);
+            if (typeof timer.unref === "function") timer.unref();
+          }),
+        ]);
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+    };
+
+    if (this.inFlight !== null) {
+      await raceWithDeadline(this.inFlight);
+      if (this.inFlight !== null) return;
+    }
+
     this.rotateCurrentCollectionFrame();
 
     const frames = this.sendQueue.readAll();
@@ -248,10 +277,11 @@ export class CollectionFrameStore {
         const gzipped = new Uint8Array(zlib.gzipSync(Buffer.from(jsonData)));
 
         const controller = new AbortController();
-        const timeout = setTimeout(
-          () => controller.abort(),
-          timeoutMs ?? this.uploadTimeout,
-        );
+        const requestTimeout =
+          deadline !== undefined
+            ? Math.max(0, deadline - Date.now())
+            : this.uploadTimeout;
+        const timeout = setTimeout(() => controller.abort(), requestTimeout);
         if (typeof timeout.unref === "function") {
           timeout.unref();
         }
@@ -283,13 +313,6 @@ export class CollectionFrameStore {
       }
     })();
 
-    if (timeoutMs !== undefined) {
-      await Promise.race([
-        uploadPromise,
-        new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
-      ]);
-    } else {
-      await uploadPromise;
-    }
+    await raceWithDeadline(uploadPromise);
   }
 }

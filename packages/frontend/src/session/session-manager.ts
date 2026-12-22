@@ -61,7 +61,7 @@ export class SessionManager {
       inactivityMs: this.options.inactivityMs,
       maxDurationMs: this.options.maxDurationMs,
       onSessionEnd: (endedAtMs) => this.end(endedAtMs, false),
-      onUnloading: () => this.end(Date.now(), true),
+      onUnloading: () => this.close(),
       onSessionRestart: () => this.restart(),
       onSoftFlush: () => {
         this.persist(Date.now());
@@ -82,7 +82,8 @@ export class SessionManager {
   }
 
   close(): void {
-    this.end(Date.now(), true);
+    const expired = this.lifecycle?.expiredAt();
+    this.end(expired ?? Date.now(), true, expired != null);
   }
 
   stop(): void {
@@ -139,6 +140,7 @@ export class SessionManager {
       stored !== null &&
       (!reporting || stored.entry !== null) &&
       stored.closedAtMs !== undefined &&
+      stored.lastActivityMs <= now &&
       now - stored.lastActivityMs < inactivity &&
       now - stored.startedAtMs < maxDuration;
 
@@ -157,12 +159,12 @@ export class SessionManager {
     return resumable ? stored.lastActivityMs : now;
   }
 
-  private end(endedAtMs: number, unloading: boolean): void {
+  private end(endedAtMs: number, unloading: boolean, expired = false): void {
     if (!this.session) return;
     try {
       this.options.onEnd(this.session, endedAtMs, unloading);
     } finally {
-      if (unloading) this.persist(Date.now());
+      if (unloading && !expired) this.persist(Date.now());
       else clearStoredSession(this.options.storeKey);
       this.session = null;
     }

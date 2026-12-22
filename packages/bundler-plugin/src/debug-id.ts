@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 export const DEBUG_ID_COMMENT_PREFIX = "//# debugId=";
 
 const DEBUG_ID_RE =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MARKER_RE =
   /traceway-dbid-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/;
 const COMMENT_RE =
